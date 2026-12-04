@@ -293,6 +293,65 @@ fn readme_states_known_limitations_and_the_release_gate() {
     }
 }
 
+/// Strips surrounding punctuation so `(64)`, `121.` and `"121,"` are read as
+/// numbers: a parenthesized or sentence-final count hides a claim just as well.
+fn trim_alnum(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+}
+
+/// Any case count the README attributes to the paired convergence harness must
+/// be the count `parity.json` declares. The number is read from the pin at test
+/// time, exactly as `tests/test_parity_pin.py` advises, so a real paired update
+/// that moves the pin never needs an edit here.
+#[test]
+fn readme_paired_harness_count_matches_the_declared_pin() {
+    let pin: serde_json::Value =
+        serde_json::from_str(&read("parity.json")).expect("parity.json parses as JSON");
+    let declared = pin["goldenCaseCount"]
+        .as_u64()
+        .expect("parity.json declares a numeric goldenCaseCount");
+
+    // Sentences, with code spans removed (`parity.json` must not split one) and
+    // wrapping whitespace normalized so a line break cannot hide a claim.
+    let prose = prose_only(&read("README.md"));
+    let normalized = prose.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut stale: Vec<u64> = Vec::new();
+    for sentence in normalized.split('.') {
+        let lowered = sentence.to_ascii_lowercase();
+        if !lowered.contains("harness") && !lowered.contains("convergence") {
+            continue;
+        }
+        let words: Vec<&str> = sentence.split_whitespace().collect();
+        for (index, word) in words.iter().enumerate() {
+            // "64-case" / "64-case-sized" style compounds.
+            let claimed = word
+                .split_once('-')
+                .filter(|(_, suffix)| suffix.starts_with("case"))
+                .and_then(|(number, _)| number.parse::<u64>().ok())
+                .or_else(|| {
+                    // "121 cases" / "121 golden cases" / "121 (golden) cases".
+                    let number = trim_alnum(word).parse::<u64>().ok()?;
+                    let mut next = trim_alnum(words.get(index + 1).copied()?);
+                    if next.eq_ignore_ascii_case("golden") {
+                        next = trim_alnum(words.get(index + 2).copied()?);
+                    }
+                    (next.eq_ignore_ascii_case("case") || next.eq_ignore_ascii_case("cases"))
+                        .then_some(number)
+                });
+            if let Some(claimed) = claimed.filter(|claimed| *claimed != declared) {
+                stale.push(claimed);
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "README.md attributes case count(s) {stale:?} to the paired convergence harness, \
+         but parity.json declares goldenCaseCount = {declared}. The README must state the \
+         count the pin and the committed docs/evidence report agree on; update the sentence \
+         (or drop the bare number and name parity.json) rather than editing this test."
+    );
+}
+
 /// `CHANGELOG.md` exists and records only what is already on `main`.
 #[test]
 fn changelog_opens_with_an_unreleased_section() {
