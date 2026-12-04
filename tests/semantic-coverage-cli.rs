@@ -234,44 +234,149 @@ fn both_flags_refuse_fix_and_show_config_with_exit_two() {
     }
 
     // Both JSON surfaces write a document to stdout, so they cannot run together.
-    let out = run(
-        dir.path(),
-        &["a.verse", "--dump-scopes", "--semantic-coverage"],
-        None,
-    );
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(out.stdout.is_empty());
+    // `docs/cli.md` documents the conflict in both surface sections; pinned here
+    // is today's wording and the fact that no surface wins by being named first.
+    // A machine format is refused before this pair is, and names only
+    // `--output-format`; that path is the test below.
+    for args in [
+        vec!["a.verse", "--dump-scopes", "--semantic-coverage"],
+        vec!["a.verse", "--semantic-coverage", "--dump-scopes"],
+        vec![
+            "a.verse",
+            "--dump-scopes",
+            "--semantic-coverage",
+            "--output-format=text",
+        ],
+    ] {
+        let out = run(dir.path(), &args, None);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?} wrote stdout");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("--dump-scopes"), "{args:?}: {message}");
+        assert!(
+            message.contains("--semantic-coverage"),
+            "{args:?}: {message}"
+        );
+    }
 }
 
 /// A machine format keeps being reported through its own envelope: the conflict
-/// message must not be swallowed into a scope graph or a coverage summary.
+/// message must not be swallowed into a scope graph or a coverage summary, and it
+/// must name both the surface and `--output-format` so a CI author can see which
+/// flag to drop. `github` annotates findings only, so an execution error leaves
+/// its stdout empty and the wording reaches stderr, as `docs/cli.md` states.
 #[test]
 fn machine_formats_report_the_conflict_without_emitting_a_document() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.verse"), b"A := 1\n").unwrap();
-    for format in ["json", "sarif"] {
+    for format in ["json", "sarif", "github"] {
         for surface in ["--semantic-coverage", "--dump-scopes"] {
             let flag = format!("--output-format={format}");
-            let out = run(dir.path(), &["a.verse", surface, flag.as_str()], None);
-            assert_eq!(out.status.code(), Some(2), "{surface} {format}: {out:?}");
-            let text = String::from_utf8(out.stdout).unwrap();
-            // The machine envelope carries the execution error; a coverage summary
-            // or a scope graph must never appear in its place.
-            match format {
-                "json" => assert!(text.contains("executionErrors"), "{surface}: {text}"),
-                _ => assert!(
-                    text.contains("toolExecutionNotifications"),
-                    "{surface}: {text}"
-                ),
-            }
-            assert!(
-                text.contains("cannot be combined") || text.contains("emits its own JSON"),
-                "{surface} {format}: the conflict must be named: {text}"
+            let args = ["a.verse", surface, flag.as_str()];
+            let out = run(dir.path(), &args, None);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            // The documented wording, naming the surface and the refused flag.
+            let expected = format!(
+                "{surface} emits its own JSON; drop --output-format \
+                 (only the default text setting is accepted)"
             );
-            for absent in ["sourcesAnalyzed", "\"scopes\"", "\"bindings\""] {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.trim(), format!("verse-lint: {expected}"), "{args:?}");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            match format {
+                // A workflow command is only ever a finding, so this format has
+                // no envelope to carry the refusal and stdout stays empty.
+                "github" => assert!(stdout.is_empty(), "{args:?} wrote stdout"),
+                "json" => {
+                    let value: Value =
+                        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                    assert_eq!(
+                        value["executionErrors"][0]["message"].as_str(),
+                        Some(expected.as_str()),
+                        "{args:?}"
+                    );
+                    assert_eq!(
+                        value["diagnostics"],
+                        serde_json::json!([]),
+                        "{args:?} reported a finding"
+                    );
+                    assert_eq!(value["summary"]["complete"], false, "{args:?}");
+                }
+                _ => {
+                    let value: Value =
+                        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                    let invocation = &value["runs"][0]["invocations"][0];
+                    assert_eq!(invocation["executionSuccessful"], false, "{args:?}");
+                    assert_eq!(invocation["exitCode"], 2, "{args:?}");
+                    assert_eq!(
+                        invocation["toolExecutionNotifications"][0]["message"]["text"].as_str(),
+                        Some(expected.as_str()),
+                        "{args:?}"
+                    );
+                    assert_eq!(
+                        value["runs"][0]["results"],
+                        serde_json::json!([]),
+                        "{args:?} reported a finding"
+                    );
+                }
+            }
+            // A coverage summary or a scope graph must never appear where the
+            // consumer expects the format it asked for.
+            for absent in [
+                "sourcesAnalyzed",
+                "\"scopes\"",
+                "\"bindings\"",
+                "\"isComplete\"",
+            ] {
                 assert!(
-                    !text.contains(absent),
-                    "{surface} {format} emitted a document: {absent} in {text}"
+                    !stdout.contains(absent),
+                    "{args:?} emitted a document: {absent}"
+                );
+            }
+        }
+    }
+}
+
+/// `text` is the default setting both surfaces accept, so naming it explicitly
+/// must be the same run: `docs/cli.md` promises this for `--dump-scopes`
+/// ("naming `text` explicitly is accepted") and for `--semantic-coverage`
+/// ("accepts only the default text setting"). The promise is checked byte for
+/// byte instead of assumed, in both spellings clap accepts.
+#[test]
+fn an_explicit_text_output_format_prints_the_same_document_as_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.verse"),
+        "F(X:int):void =\n    Print(X)\n",
+    )
+    .unwrap();
+    for surface in ["--semantic-coverage", "--dump-scopes"] {
+        let default = run(dir.path(), &["a.verse", surface], None);
+        assert_eq!(default.status.code(), Some(0), "{surface}: {default:?}");
+        assert!(default.stderr.is_empty(), "{surface}: {default:?}");
+        for args in [
+            vec!["a.verse", surface, "--output-format=text"],
+            vec!["a.verse", surface, "--output-format", "text"],
+        ] {
+            let out = run(dir.path(), &args, None);
+            assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+            assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+            assert_eq!(
+                out.stdout, default.stdout,
+                "{args:?} differs from the default spelling"
+            );
+            // The bytes agree because both runs printed a document, not because
+            // both printed nothing.
+            let value: Value =
+                serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert_eq!(value["schemaVersion"], 1, "{args:?}: {value}");
+            assert_eq!(value["files"][0]["path"], "a.verse", "{args:?}: {value}");
+            if surface == "--semantic-coverage" {
+                schema().validate(&value).expect("coverage document schema");
+            } else {
+                assert!(
+                    value["files"][0]["scopes"].as_array().unwrap().len() > 1,
+                    "{args:?}: {value}"
                 );
             }
         }
