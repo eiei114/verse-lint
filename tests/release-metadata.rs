@@ -293,6 +293,12 @@ fn readme_states_known_limitations_and_the_release_gate() {
     }
 }
 
+/// Strips surrounding punctuation so `(64)`, `121.` and `"121,"` are read as
+/// numbers: a parenthesized or sentence-final count hides a claim just as well.
+fn trim_alnum(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+}
+
 /// Any case count the README attributes to the paired convergence harness must
 /// be the count `parity.json` declares. The number is read from the pin at test
 /// time, exactly as `tests/test_parity_pin.py` advises, so a real paired update
@@ -323,13 +329,12 @@ fn readme_paired_harness_count_matches_the_declared_pin() {
                 .filter(|(_, suffix)| suffix.starts_with("case"))
                 .and_then(|(number, _)| number.parse::<u64>().ok())
                 .or_else(|| {
-                    // "121 cases" / "121 golden cases" style phrases.
-                    let number = word.parse::<u64>().ok()?;
-                    let mut next = words.get(index + 1).copied()?;
+                    // "121 cases" / "121 golden cases" / "121 (golden) cases".
+                    let number = trim_alnum(word).parse::<u64>().ok()?;
+                    let mut next = trim_alnum(words.get(index + 1).copied()?);
                     if next.eq_ignore_ascii_case("golden") {
-                        next = words.get(index + 2).copied()?;
+                        next = trim_alnum(words.get(index + 2).copied()?);
                     }
-                    let next = next.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
                     (next.eq_ignore_ascii_case("case") || next.eq_ignore_ascii_case("cases"))
                         .then_some(number)
                 });
