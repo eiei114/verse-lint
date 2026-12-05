@@ -372,6 +372,40 @@ fn changelog_opens_with_an_unreleased_section() {
     );
 }
 
+/// Every shipped rule is named in the changelog at least once, so a user moving
+/// between alphas can learn which rules exist. The IDs are read from the
+/// `docs/rules.md` table, which `src/doc-drift-tests.rs` pins to `REGISTRY` in
+/// both directions, so a new registry entry cannot ship without a mention here.
+#[test]
+fn changelog_mentions_every_registered_rule() {
+    let changelog = read("CHANGELOG.md");
+    let index = read("docs/rules.md");
+    let mut ids: Vec<&str> = Vec::new();
+    for line in index.lines() {
+        let Some(rest) = line.strip_prefix("| [") else {
+            continue;
+        };
+        let id = rest
+            .get(..5)
+            .unwrap_or_else(|| panic!("docs/rules.md: malformed rule row {line:?}"));
+        ids.push(id);
+    }
+    assert!(
+        !ids.is_empty(),
+        "docs/rules.md lists no rule rows; this guard would silently pass"
+    );
+    let missing: Vec<&str> = ids
+        .into_iter()
+        .filter(|id| !changelog.contains(id))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "CHANGELOG.md never mentions {missing:?}; every registered rule must appear at \
+         least once so an upgrading user learns it shipped. Name the rule under \
+         `## Unreleased` rather than weakening this guard."
+    );
+}
+
 /// The checklist exists and keeps the human-owned steps, including the CI rule.
 #[test]
 fn release_checklist_keeps_the_human_owned_steps() {
