@@ -162,6 +162,98 @@ fn dump_refuses_each_documented_conflict_with_exit_two() {
 }
 
 #[test]
+fn dump_machine_format_conflicts_keep_each_formats_error_channel() {
+    // docs/cli.md, "--dump-scopes": the flag conflicts "with every
+    // --output-format other than the default text setting (naming `text`
+    // explicitly is accepted). ... A requested `json` or `sarif` format still
+    // reports the conflict through its normal envelope rather than printing a
+    // graph; `github` reports it on stderr with the text-format wording."
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("a.verse"), b"A := 1\n").unwrap();
+
+    let out = run(
+        directory.path(),
+        &["a.verse", "--dump-scopes", "--output-format=json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["summary"]["complete"], false);
+    assert!(report["diagnostics"].as_array().unwrap().is_empty());
+    let errors = report["executionErrors"].as_array().unwrap();
+    assert!(!errors.is_empty(), "{report}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--dump-scopes"),
+        "the envelope must name the conflict: {report}"
+    );
+    // The envelope is a diagnostic report, never a scope graph.
+    assert!(
+        report.get("files").is_none() && report.get("scopes").is_none(),
+        "json emitted a graph: {report}"
+    );
+
+    let out = run(
+        directory.path(),
+        &["a.verse", "--dump-scopes", "--output-format=sarif"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run_object = &value["runs"][0];
+    let invocation = &run_object["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], false);
+    assert_eq!(invocation["exitCode"], 2);
+    assert!(run_object["results"].as_array().unwrap().is_empty());
+    assert!(run_object["artifacts"].as_array().unwrap().is_empty());
+    let notifications = invocation["toolExecutionNotifications"].as_array().unwrap();
+    assert!(!notifications.is_empty(), "{value}");
+    assert!(
+        notifications[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--dump-scopes"),
+        "the envelope must name the conflict: {value}"
+    );
+    assert!(
+        value.get("files").is_none(),
+        "sarif emitted a graph: {value}"
+    );
+
+    // github has no envelope: stdout stays empty and the conflict keeps the
+    // text-format stderr wording, like any execution error.
+    let out = run(
+        directory.path(),
+        &["a.verse", "--dump-scopes", "--output-format=github"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "github wrote stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.starts_with("verse-lint: ") && stderr.contains("--dump-scopes"),
+        "github must keep the text-format stderr wording: {stderr}"
+    );
+
+    // Naming the default text setting explicitly stays accepted, so the
+    // refusals above are about the machine formats, not the flag itself.
+    let out = run(
+        directory.path(),
+        &["a.verse", "--dump-scopes", "--output-format=text"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["schemaVersion"], 1);
+}
+
+#[test]
 fn dump_fails_closed_on_inputs_that_today_fail_coverage_validation() {
     let directory = tempfile::tempdir().unwrap();
     for (name, source) in [

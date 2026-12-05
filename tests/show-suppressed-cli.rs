@@ -229,6 +229,127 @@ fn show_config_conflict_exits_two_without_diagnostics() {
     assert!(!report["executionErrors"].as_array().unwrap().is_empty());
 }
 
+/// The refusal text before clap's usage block. The usage line echoes whatever
+/// the caller passed, so only this part proves which arguments actually
+/// conflict: dropping `--show-suppressed` from the conflict list still leaves it
+/// in the usage line, and an assertion matching the whole stderr would miss it.
+fn conflict_text(text: &str) -> &str {
+    text.split("Usage:").next().unwrap_or(text)
+}
+
+#[test]
+fn show_config_conflict_holds_with_a_source_path_in_every_format() {
+    // docs/cli.md, "Suppressed findings": "`--show-suppressed --show-config` is
+    // rejected like every other `--show-config` conflict (exit 2)." A source
+    // path must not soften the refusal, and each requested format keeps its
+    // documented error channel: an envelope for json/sarif ("Output contract"),
+    // stderr with the text-format wording for github ("GitHub annotations").
+    let dir = project(&[("a.verse", MIXED)]);
+    let out = run(
+        dir.path(),
+        &["--show-config", "--show-suppressed", "a.verse"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "a conflict must not print a config");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let conflict = conflict_text(&stderr);
+    assert!(
+        conflict.contains("--show-config") && conflict.contains("--show-suppressed"),
+        "the refusal must name both conflicting flags: {stderr}"
+    );
+
+    let out = run(
+        dir.path(),
+        &[
+            "--show-config",
+            "--show-suppressed",
+            "a.verse",
+            "--output-format=json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["summary"]["complete"], false);
+    assert!(report["diagnostics"].as_array().unwrap().is_empty());
+    let errors = report["executionErrors"].as_array().unwrap();
+    assert!(!errors.is_empty(), "{report}");
+    let message = errors[0]["message"].as_str().unwrap();
+    let conflict = conflict_text(message);
+    assert!(
+        conflict.contains("--show-config") && conflict.contains("--show-suppressed"),
+        "the envelope must name both conflicting flags: {report}"
+    );
+
+    let out = run(
+        dir.path(),
+        &[
+            "--show-config",
+            "--show-suppressed",
+            "a.verse",
+            "--output-format=sarif",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run_object = &value["runs"][0];
+    let invocation = &run_object["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], false);
+    assert_eq!(invocation["exitCode"], 2);
+    assert!(run_object["results"].as_array().unwrap().is_empty());
+    let notifications = invocation["toolExecutionNotifications"].as_array().unwrap();
+    assert!(!notifications.is_empty(), "{value}");
+    let notification = notifications[0]["message"]["text"].as_str().unwrap();
+    let conflict = conflict_text(notification);
+    assert!(
+        conflict.contains("--show-config") && conflict.contains("--show-suppressed"),
+        "the envelope must name both conflicting flags: {value}"
+    );
+
+    // github has no envelope: stdout stays empty and stderr keeps the
+    // text-format wording, prefixed like every other execution error.
+    let text = run(
+        dir.path(),
+        &[
+            "--show-config",
+            "--show-suppressed",
+            "a.verse",
+            "--output-format=text",
+        ],
+    );
+    assert_eq!(text.status.code(), Some(2));
+    assert!(text.stdout.is_empty());
+    let out = run(
+        dir.path(),
+        &[
+            "--show-config",
+            "--show-suppressed",
+            "a.verse",
+            "--output-format=github",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "a conflict must not print a workflow command"
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let conflict = conflict_text(&stderr);
+    assert!(
+        conflict.contains("--show-config") && conflict.contains("--show-suppressed"),
+        "github must name both conflicting flags on stderr: {stderr}"
+    );
+    assert_eq!(
+        stderr
+            .strip_prefix("verse-lint: ")
+            .expect("the documented execution-error prefix")
+            .trim_end_matches('\n'),
+        String::from_utf8(text.stderr)
+            .unwrap()
+            .trim_end_matches('\n'),
+        "github must report the conflict with the text-format wording on stderr"
+    );
+}
+
 #[test]
 fn sarif_never_presents_a_suppressed_finding_as_a_normal_result() {
     let dir = project(&[("a.verse", MIXED)]);
