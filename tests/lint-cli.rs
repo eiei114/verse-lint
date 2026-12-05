@@ -181,6 +181,96 @@ fn malformed_input_is_execution_failure_not_a_lint_rule() {
 }
 
 #[test]
+fn text_color_matrix_follows_the_documented_color_contract() {
+    // docs/cli.md: "--color auto|always|never affects text only; auto respects
+    // terminal detection and NO_COLOR". `always` is an explicit override and
+    // never consults NO_COLOR; only `auto` does.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("verse.toml"),
+        "[lint]\nselect = ['V1001', 'V2001']\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("error.verse"), "A := 1  \n").unwrap();
+    std::fs::write(
+        dir.path().join("warn.verse"),
+        format!("# {}\n", "a".repeat(121)),
+    )
+    .unwrap();
+
+    let run = |color: &str, no_color: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_verse-lint"));
+        cmd.current_dir(dir.path())
+            .args(["error.verse", "warn.verse", "--color", color]);
+        match no_color {
+            Some(value) => cmd.env("NO_COLOR", value),
+            None => cmd.env_remove("NO_COLOR"),
+        };
+        cmd.output().unwrap()
+    };
+
+    // Strip every `\x1b[…m` sequence, asserting each one is well formed.
+    fn strip_ansi(text: &str) -> String {
+        let mut plain = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('\x1b') {
+            plain.push_str(&rest[..start]);
+            let esc = &rest[start..];
+            assert!(esc.starts_with("\x1b["), "{esc:?}");
+            let end = esc.find('m').expect("unterminated escape");
+            rest = &esc[end + 1..];
+        }
+        plain.push_str(rest);
+        plain
+    }
+
+    let always = run("always", None);
+    assert_eq!(always.status.code(), Some(1));
+    let colored = String::from_utf8(always.stdout).unwrap();
+    let lines: Vec<&str> = colored.lines().collect();
+    assert_eq!(lines.len(), 2, "{colored:?}");
+    for line in &lines {
+        assert!(line.starts_with("\x1b[31m"), "{line:?}");
+        assert!(line.ends_with("\x1b[0m"), "{line:?}");
+    }
+    // Colour is not severity-aware today: the V2001 warning is red too. This
+    // pins current behaviour; severity-aware colour is a separate decision.
+    assert!(
+        lines.iter().any(|l| l.contains("error V1001")),
+        "{colored:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("warning V2001")),
+        "{colored:?}"
+    );
+
+    let never = run("never", None);
+    assert_eq!(never.status.code(), Some(1));
+    assert!(!never.stdout.contains(&27));
+    assert!(!never.stderr.contains(&27));
+    // The two runs differ in bytes only by the escape sequences.
+    assert_eq!(strip_ansi(&colored).as_bytes(), never.stdout);
+
+    // A captured pipe is never a terminal, so `auto` stays plain even with
+    // NO_COLOR unset in the child environment.
+    let auto = run("auto", None);
+    assert_eq!(auto.status.code(), Some(1));
+    assert!(!auto.stdout.contains(&27));
+    assert!(!auto.stderr.contains(&27));
+    assert_eq!(auto.stdout, never.stdout);
+    // With NO_COLOR set, `auto` is plain for both reasons at once.
+    let auto_no_color = run("auto", Some("1"));
+    assert_eq!(auto_no_color.status.code(), Some(1));
+    assert_eq!(auto_no_color.stdout, never.stdout);
+
+    // Precedence pinned from today's behaviour: `always` overrides NO_COLOR;
+    // only `auto` consults it.
+    let always_no_color = run("always", Some("1"));
+    assert_eq!(always_no_color.status.code(), Some(1));
+    assert_eq!(always_no_color.stdout, colored.as_bytes());
+}
+
+#[test]
 fn real_file_and_readonly_inspection_do_not_modify_bytes_or_mtime() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("日本語 space 😀.verse");
