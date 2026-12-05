@@ -64,8 +64,11 @@ try {
     if ($python) {
         & $python.Source -X utf8 "$PSScriptRoot/../tests/test_parity_pin.py"
         if ($LASTEXITCODE -ne 0) { throw 'Parity pin self-check failed' }
+        & $python.Source -X utf8 "$PSScriptRoot/../tests/test_package.py"
+        if ($LASTEXITCODE -ne 0) { throw 'Packaging unit tests failed' }
     } else {
         Write-Output 'skipped: parity pin self-check (python not on PATH)'
+        Write-Output 'skipped: packaging unit tests (python not on PATH)'
     }
     Write-Output 'Verification passed (UEFN acceptance is a separate gate).'
 } finally {
