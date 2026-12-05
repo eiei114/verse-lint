@@ -188,7 +188,7 @@ fn text_color_matrix_follows_the_documented_color_contract() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("verse.toml"),
-        "[lint]\nselect = ['V1001', 'V2001']\n",
+        "schema-version = 1\n[lint]\nselect = ['V1001', 'V2001']\n",
     )
     .unwrap();
     std::fs::write(dir.path().join("error.verse"), "A := 1  \n").unwrap();
