@@ -229,6 +229,14 @@ fn show_config_conflict_exits_two_without_diagnostics() {
     assert!(!report["executionErrors"].as_array().unwrap().is_empty());
 }
 
+/// The refusal text before clap's usage block. The usage line echoes whatever
+/// the caller passed, so only this part proves which arguments actually
+/// conflict: dropping `--show-suppressed` from the conflict list still leaves it
+/// in the usage line, and an assertion matching the whole stderr would miss it.
+fn conflict_text(text: &str) -> &str {
+    text.split("Usage:").next().unwrap_or(text)
+}
+
 #[test]
 fn show_config_conflict_holds_with_a_source_path_in_every_format() {
     // docs/cli.md, "Suppressed findings": "`--show-suppressed --show-config` is
@@ -244,9 +252,10 @@ fn show_config_conflict_holds_with_a_source_path_in_every_format() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "a conflict must not print a config");
     let stderr = String::from_utf8(out.stderr).unwrap();
+    let conflict = conflict_text(&stderr);
     assert!(
-        stderr.contains("--show-suppressed"),
-        "the message must name the conflicting flag: {stderr}"
+        conflict.contains("--show-config") && conflict.contains("--show-suppressed"),
+        "the refusal must name both conflicting flags: {stderr}"
     );
 
     let out = run(
@@ -264,12 +273,11 @@ fn show_config_conflict_holds_with_a_source_path_in_every_format() {
     assert!(report["diagnostics"].as_array().unwrap().is_empty());
     let errors = report["executionErrors"].as_array().unwrap();
     assert!(!errors.is_empty(), "{report}");
+    let message = errors[0]["message"].as_str().unwrap();
+    let conflict = conflict_text(message);
     assert!(
-        errors[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("--show-suppressed"),
-        "the envelope must name the conflicting flag: {report}"
+        conflict.contains("--show-config") && conflict.contains("--show-suppressed"),
+        "the envelope must name both conflicting flags: {report}"
     );
 
     let out = run(
@@ -290,12 +298,11 @@ fn show_config_conflict_holds_with_a_source_path_in_every_format() {
     assert!(run_object["results"].as_array().unwrap().is_empty());
     let notifications = invocation["toolExecutionNotifications"].as_array().unwrap();
     assert!(!notifications.is_empty(), "{value}");
+    let notification = notifications[0]["message"]["text"].as_str().unwrap();
+    let conflict = conflict_text(notification);
     assert!(
-        notifications[0]["message"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("--show-suppressed"),
-        "the envelope must name the conflicting flag: {value}"
+        conflict.contains("--show-config") && conflict.contains("--show-suppressed"),
+        "the envelope must name both conflicting flags: {value}"
     );
 
     // github has no envelope: stdout stays empty and stderr keeps the
@@ -325,9 +332,14 @@ fn show_config_conflict_holds_with_a_source_path_in_every_format() {
         out.stdout.is_empty(),
         "a conflict must not print a workflow command"
     );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let conflict = conflict_text(&stderr);
+    assert!(
+        conflict.contains("--show-config") && conflict.contains("--show-suppressed"),
+        "github must name both conflicting flags on stderr: {stderr}"
+    );
     assert_eq!(
-        String::from_utf8(out.stderr)
-            .unwrap()
+        stderr
             .strip_prefix("verse-lint: ")
             .expect("the documented execution-error prefix")
             .trim_end_matches('\n'),
