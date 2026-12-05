@@ -372,6 +372,157 @@ fn changelog_opens_with_an_unreleased_section() {
     );
 }
 
+/// One row of the `docs/rules.md` table: the rule ID and the table's default
+/// column (`On` or `Off`).
+struct RuleRow<'a> {
+    id: &'a str,
+    on_by_default: bool,
+}
+
+/// The rule rows of `docs/rules.md`, whose IDs and defaults are pinned to
+/// `REGISTRY` in both directions by
+/// `src/doc-drift-tests.rs::rule_table_matches_the_registry_in_both_directions`.
+fn documented_rules(index: &str) -> Vec<RuleRow<'_>> {
+    let mut rows = Vec::new();
+    for line in index.lines() {
+        let Some(rest) = line.strip_prefix("| [") else {
+            continue;
+        };
+        let id = rest
+            .get(..5)
+            .unwrap_or_else(|| panic!("docs/rules.md: malformed rule row {line:?}"));
+        // The row is `| [ID name](doc) | Default | Severity | Safe fix |`, so the
+        // default cell is the second `|`-separated field of the remainder.
+        let default = rest
+            .split('|')
+            .nth(1)
+            .map(str::trim)
+            .unwrap_or_else(|| panic!("docs/rules.md: the {id} row has no default cell"));
+        let on_by_default = match default {
+            "On" => true,
+            "Off" => false,
+            other => panic!("docs/rules.md: the {id} row has an unknown default {other:?}"),
+        };
+        rows.push(RuleRow { id, on_by_default });
+    }
+    rows
+}
+
+/// Every shipped rule is named in the changelog at least once, so a user moving
+/// between alphas can learn which rules exist. The IDs and the on-by-default
+/// split are read from the `docs/rules.md` table, which `src/doc-drift-tests.rs`
+/// pins to `REGISTRY` in both directions, so a new registry entry cannot ship
+/// without a mention here.
+///
+/// The `## Unreleased` rule bullet must also state the shipped count and call
+/// each opt-in rule an opt-in warning: a bullet that lists eleven IDs while
+/// still opening "Five rules" would pass a bare ID-presence check.
+#[test]
+fn changelog_mentions_every_registered_rule() {
+    let changelog = read("CHANGELOG.md");
+    let index = read("docs/rules.md");
+    let rows = documented_rules(&index);
+    assert!(
+        !rows.is_empty(),
+        "docs/rules.md lists no rule rows; this guard would silently pass"
+    );
+    let missing: Vec<&str> = rows
+        .iter()
+        .map(|row| row.id)
+        .filter(|id| !changelog.contains(id))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "CHANGELOG.md never mentions {missing:?}; every registered rule must appear at \
+         least once so an upgrading user learns it shipped. Name the rule under \
+         `## Unreleased` rather than weakening this guard."
+    );
+
+    // The count and the default split live in the first `## Unreleased` rule bullet,
+    // so read that bullet rather than the whole file: a rule named only under an
+    // older release heading does not tell an upgrading reader what ships now.
+    let unreleased = changelog
+        .split_once("\n## Unreleased\n")
+        .map(|(_, rest)| rest.split("\n## ").next().unwrap_or(rest))
+        .unwrap_or_else(|| panic!("CHANGELOG.md must keep an `## Unreleased` section"));
+    let mut bullet_lines = Vec::new();
+    for line in unreleased
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("- "))
+    {
+        if !bullet_lines.is_empty() && line.trim_start().starts_with("- ") {
+            break; // a following bullet is a different claim, not part of this one
+        }
+        bullet_lines.push(line);
+    }
+    let bullet = bullet_lines.join("\n");
+    let wording = bullet.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Opening with the shipped total stops a bullet that lists every ID from still
+    // telling the reader an older count ("Five rules" was exactly that drift).
+    let count = row_count_words(rows.len())
+        .unwrap_or_else(|| panic!("this guard knows no word for {} rules", rows.len()));
+    assert!(
+        wording
+            .trim_start_matches("- ")
+            .get(..count.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(count))
+            && wording
+                .trim_start_matches("- ")
+                .get(count.len()..)
+                .is_some_and(|rest| rest.trim_start().starts_with("rules")),
+        "the `## Unreleased` rule bullet must open with the shipped count ({count}) and \
+         the word `rules`; found {bullet:?}"
+    );
+    assert!(
+        wording.contains("on by default") && wording.contains("opt-in"),
+        "the `## Unreleased` rule bullet must state which rules are `on by default` and \
+         which are `opt-in`; found {bullet:?}"
+    );
+    // Everything before `plus` is the default group, everything after it the opt-in
+    // group. A bullet that lists an ID on the wrong side of that word misleads the
+    // reader about whether they must select the rule, so each ID is checked on its
+    // own side rather than merely appearing somewhere in the bullet.
+    let (group_default, group_opt_in) = wording.split_once(" plus ").unwrap_or_else(|| {
+        panic!(
+            "the `## Unreleased` rule bullet must join its two default groups with \
+                    ` plus `; found {bullet:?}"
+        )
+    });
+    let names = |group: &str, id: &str| {
+        group.split_whitespace().any(|word| {
+            word.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .eq(id)
+        })
+    };
+    let wrongly_placed: Vec<&str> = rows
+        .iter()
+        .filter(|row| {
+            let group = if row.on_by_default {
+                group_default
+            } else {
+                group_opt_in
+            };
+            !names(group, row.id)
+        })
+        .map(|row| row.id)
+        .collect();
+    assert!(
+        wrongly_placed.is_empty(),
+        "the `## Unreleased` rule bullet misplaces {wrongly_placed:?}: a rule the table \
+         selects by default belongs before `plus`, every opt-in rule after it. The \
+         bullet currently reads {bullet:?}"
+    );
+}
+
+/// The lower-case English count word the changelog uses for `count` rules.
+fn row_count_words(count: usize) -> Option<&'static str> {
+    const WORDS: [&str; 13] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve",
+    ];
+    WORDS.get(count).copied()
+}
+
 /// The checklist exists and keeps the human-owned steps, including the CI rule.
 #[test]
 fn release_checklist_keeps_the_human_owned_steps() {

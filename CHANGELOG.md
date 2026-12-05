@@ -12,9 +12,28 @@ alpha.
 
 ### Added
 
-- Five style rules: V1001 trailing whitespace, V1002 missing final newline and
-  V1003 tab indentation (on by default), plus V2001 line length and V2002 bare
-  `TODO` comment (opt-in warnings). Each rule has a document under `docs/rules/`.
+- Eleven rules: V1001 trailing whitespace, V1002 missing final newline and
+  V1003 tab indentation (on by default), plus V1004 space indent width, V1005
+  excess final blank lines, V2001 line length, V2002 bare `TODO` comment, V2003
+  mixed line endings, V3001 unused declaration, V3002 unresolved reference and
+  V3003 variable shadowing (opt-in warnings). Each rule has a document under
+  `docs/rules/`.
+- V1004 space-indent-width and V1005 excess-final-blank-lines, two more opt-in
+  V1 warnings with no safe fix. V1004 checks space indentation against
+  `[lint] indent-width` (default 4, never inferred from the file); V1005
+  reports blank lines left after the last content line and needs no
+  configuration beyond selection.
+- V2003 mixed-line-endings, an opt-in warning that reports one finding when a
+  file mixes LF and CRLF terminators; it needs no configuration beyond
+  selection.
+- Semantic rules V3001 unused-declaration, V3002 unresolved-reference and V3003
+  variable-shadowing, opt-in warnings that read the scope graph instead of the
+  token list. All three stay silent on a file whose semantic model is
+  incomplete — no diagnostic and no execution error. V3001 reports unused
+  parameters only when `[lint] unused-parameters` turns them on, V3002 needs
+  `[lint] external-names` for project externals beyond its short built-in
+  allowlist, and V3003 honours `[lint] shadow-allow` for deliberate naming
+  conventions.
 - Narrow line suppression: only lexer-confirmed line comments whose content
   begins exactly `verse-lint:` are directives, so strings and block comments can
   never suppress a finding. `--show-suppressed` also lists the findings a
