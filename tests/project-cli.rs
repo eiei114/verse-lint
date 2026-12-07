@@ -1,8 +1,9 @@
 use serde_json::Value;
 use std::{
     fs,
+    io::Write,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 fn run(root: &Path, args: &[&str]) -> Output {
@@ -19,6 +20,22 @@ fn json(root: &Path, args: &[&str]) -> (Output, Value) {
     let value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
     (out, value)
+}
+fn stdin_run(root: &Path, bytes: &[u8], args: &[&str]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_verse-lint"))
+        .current_dir(root)
+        .arg("-")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    child.wait_with_output().unwrap()
+}
+fn text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[test]
@@ -349,4 +366,235 @@ fn show_config_still_validates_rule_selection() {
     let out = run(root, &["--show-config", "--select=V1001"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8(out.stdout).unwrap().contains("select"));
+}
+
+/// `src/main.rs` resolves the configuration once, before the `--show-config`
+/// branch, and `--stdin-filepath` is the documented virtual start of that search
+/// (`docs/cli.md`: "With virtual stdin, start at the virtual parent"). The two
+/// answers are kept apart so a resolver that stopped seeing the virtual path
+/// would print CWD's configuration instead: the `verse.toml` above
+/// `project/sub/` selects V1001, while the one at CWD selects V2001. `.git`
+/// bounds the upward search, so nothing outside the tree can change an answer.
+fn virtual_path_tree() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("project");
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir_all(project.join("sub")).unwrap();
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    fs::write(
+        root.join("verse.toml"),
+        "[lint]\nselect = ['V2001']\nmax-line-length = 120\n",
+    )
+    .unwrap();
+    fs::write(root.join("verse-lint.ignore"), "root-ignored.verse\n").unwrap();
+    fs::write(
+        root.join("elsewhere").join("override.toml"),
+        "[lint]\nselect = ['V1002']\nmax-line-length = 88\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("verse.toml"),
+        "[lint]\nselect = ['V1001']\nmax-line-length = 99\n[files]\nexclude = ['configured.verse']\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("verse-lint.ignore"),
+        "generated.verse\ncache.verse\n",
+    )
+    .unwrap();
+    // A real finding at the virtual path: `--show-config` must never read it.
+    fs::write(project.join("sub").join("virtual.verse"), "A := 1 \n").unwrap();
+    dir
+}
+
+/// One `--show-config` header line, named by its prefix.
+fn header<'a>(shown: &'a str, prefix: &str) -> &'a str {
+    shown
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix:?} line in:\n{shown}"))
+}
+
+/// The quoted path of a header line, with separators normalised so one assertion
+/// reads the same on Windows and elsewhere: the debug format escapes a path
+/// separator as two characters.
+fn header_path(line: &str) -> String {
+    line.split('"')
+        .nth(1)
+        .unwrap_or_else(|| panic!("no quoted path in {line:?}"))
+        .replace("\\\\", "/")
+}
+
+/// The same normalisation for an expected path, so both sides are canonical.
+fn canonical(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .replace('\\', "/")
+}
+
+/// The virtual path of a stdin run below `project/`, whose `verse.toml` sits
+/// above `sub/`.
+const VIRTUAL: &str = "project/sub/virtual.verse";
+
+/// `--show-config --stdin-filepath <virtual path>` answers "which configuration
+/// would a stdin run as this virtual path use?", so it prints the configuration
+/// above that path, and it reads no source file.
+#[test]
+fn show_config_resolves_the_configuration_of_the_virtual_stdin_path() {
+    let dir = virtual_path_tree();
+    let root = dir.path();
+    let project = root.join("project");
+    // Control: without a virtual path the search starts at CWD.
+    let cwd = text(&run(root, &["--show-config"]));
+    let at_cwd: toml::Value = toml::from_str(&cwd).unwrap();
+    assert_eq!(at_cwd["lint"]["max-line-length"].as_integer(), Some(120));
+    assert_eq!(at_cwd["lint"]["select"][0].as_str(), Some("V2001"));
+
+    let out = run(root, &["--show-config", "--stdin-filepath", VIRTUAL]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let shown = text(&out);
+    // The configuration above `sub/`: another source, root and selection.
+    let effective: toml::Value = toml::from_str(&shown).unwrap();
+    assert_eq!(effective["lint"]["max-line-length"].as_integer(), Some(99));
+    assert_eq!(effective["lint"]["select"][0].as_str(), Some("V1001"));
+    assert_eq!(
+        effective["files"]["exclude"][0].as_str(),
+        Some("configured.verse")
+    );
+    assert_eq!(
+        header_path(header(&shown, "# source: ")),
+        canonical(&project.join("verse.toml")),
+        "{shown}"
+    );
+    assert_eq!(
+        header_path(header(&shown, "# root: ")),
+        canonical(&project),
+        "{shown}"
+    );
+    // Byte-identical to a run rooted at the configuration the virtual path
+    // selected, so the whole document is the one that root would print.
+    assert_eq!(out.stdout, run(&project, &["--show-config"]).stdout);
+    // Reads no source file: the finding on disk is never reported, and a virtual
+    // path that exists nowhere resolves to the same bytes.
+    assert!(!shown.contains("Trailing whitespace"), "{shown}");
+    let absent = run(
+        root,
+        &[
+            "--show-config",
+            "--stdin-filepath",
+            "project/sub/absent.verse",
+        ],
+    );
+    assert_eq!(absent.status.code(), Some(0), "{absent:?}");
+    assert_eq!(absent.stdout, out.stdout, "{shown}");
+    // The same virtual path drives a real stdin run: V1001 comes from
+    // `project/verse.toml`, which CWD's `select = ['V2001']` hides.
+    let stdin = stdin_run(root, b"A := 1 \n", &["--stdin-filepath", VIRTUAL]);
+    assert_eq!(stdin.status.code(), Some(1), "{stdin:?}");
+    assert_eq!(
+        text(&stdin),
+        "project/sub/virtual.verse:1:7: error V1001 Trailing whitespace\n"
+    );
+    assert_eq!(stdin_run(root, b"A := 1 \n", &[]).status.code(), Some(0));
+}
+
+/// The ignore-file header names the file at the configuration root the virtual
+/// path selected, with the merged count a run at that root applies.
+#[test]
+fn show_config_ignore_file_header_follows_the_virtual_stdin_path() {
+    let dir = virtual_path_tree();
+    let root = dir.path();
+    let project = root.join("project");
+    // CWD's own root, for contrast: one pattern and no `[files] exclude`.
+    let cwd = text(&run(root, &["--show-config"]));
+    let cwd_line = header(&cwd, "# ignore file: ");
+    assert_eq!(
+        header_path(cwd_line),
+        canonical(&root.join("verse-lint.ignore")),
+        "{cwd_line}"
+    );
+    assert!(cwd_line.contains("1 pattern(s), 1 effective"), "{cwd_line}");
+
+    let shown = text(&run(root, &["--show-config", "--stdin-filepath", VIRTUAL]));
+    let line = header(&shown, "# ignore file: ");
+    assert_eq!(
+        header_path(line),
+        canonical(&project.join("verse-lint.ignore")),
+        "{line}"
+    );
+    // Its own two patterns, plus the exclusion the same configuration adds.
+    assert!(line.contains("2 pattern(s), 3 effective"), "{line}");
+    // The same header a run rooted at that configuration prints.
+    assert_eq!(
+        line,
+        header(&text(&run(&project, &["--show-config"])), "# ignore file: ")
+    );
+}
+
+/// An explicit `--config` still wins over the virtual path, including for the
+/// root that owns the ignore file.
+#[test]
+fn explicit_config_wins_over_the_virtual_stdin_path() {
+    let dir = virtual_path_tree();
+    let root = dir.path();
+    let elsewhere = root.join("elsewhere");
+    let args = [
+        "--show-config",
+        "--config",
+        "elsewhere/override.toml",
+        "--stdin-filepath",
+        VIRTUAL,
+    ];
+    let out = run(root, &args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let shown = text(&out);
+    let effective: toml::Value = toml::from_str(&shown).unwrap();
+    assert_eq!(effective["lint"]["max-line-length"].as_integer(), Some(88));
+    assert_eq!(effective["lint"]["select"][0].as_str(), Some("V1002"));
+    assert_eq!(
+        header_path(header(&shown, "# source: ")),
+        canonical(&elsewhere.join("override.toml")),
+        "{shown}"
+    );
+    assert_eq!(
+        header_path(header(&shown, "# root: ")),
+        canonical(&elsewhere),
+        "{shown}"
+    );
+    // The explicit configuration also moves the ignore-file root away from the
+    // virtual path; the named file does not exist, so the expectation is built
+    // from that root.
+    let line = header(&shown, "# ignore file: ");
+    assert!(line.starts_with("# ignore file: none at "), "{line}");
+    assert_eq!(
+        header_path(line),
+        format!("{}/verse-lint.ignore", canonical(&elsewhere)),
+        "{line}"
+    );
+    assert!(line.contains("0 pattern(s), 0 effective"), "{line}");
+}
+
+/// `--show-config` is the only exemption: a normal run keeps rejecting
+/// `--stdin-filepath` without stdin `-`, with the message it has always used.
+#[test]
+fn stdin_filepath_without_stdin_stays_rejected_outside_show_config() {
+    let dir = virtual_path_tree();
+    let root = dir.path();
+    for args in [
+        vec!["--stdin-filepath", VIRTUAL],
+        vec!["project/sub", "--stdin-filepath", VIRTUAL],
+    ] {
+        let out = run(root, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--stdin-filepath requires stdin '-'"),
+            "{args:?}: {stderr}"
+        );
+    }
 }
