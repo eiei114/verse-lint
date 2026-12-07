@@ -306,6 +306,91 @@ fn dump_does_not_change_lint_exit_codes_or_output() {
     assert_eq!(again.status.code(), Some(1));
 }
 
+/// The dump path runs no rule, so it validates rule IDs (`validate()`) without
+/// requiring a non-empty effective selection (`active()`): an empty `select`
+/// list, or an ignore list that subtracts everything, still dumps. A mistyped
+/// rule ID stays an exit-2 error with no document, and `--show-config` keeps
+/// the stricter contract that refuses an empty selection.
+#[test]
+fn dump_accepts_an_empty_selection_but_still_rejects_unknown_rule_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("a.verse"), "F(X:int):void =\n    Print(X)\n").unwrap();
+    std::fs::write(root.join("verse.toml"), "[lint]\nselect=[]\n").unwrap();
+    // An empty configured selection is accepted: the dump runs no rule.
+    let out = run(root, &["a.verse", "--dump-scopes"], None);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["schemaVersion"], 1);
+    assert_eq!(value["files"][0]["path"], "a.verse");
+    assert!(value["files"][0]["scopes"].as_array().unwrap().len() > 1);
+    // CLI overrides that subtract every selected rule leave the same empty
+    // effective selection, and the dump accepts them too.
+    let out = run(
+        root,
+        &["a.verse", "--dump-scopes", "--select=V", "--ignore=V"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["schemaVersion"], 1);
+    // `--show-config` keeps requiring an active selection: the same empty
+    // selections are an error there, not a printed configuration.
+    for args in [
+        vec!["--show-config"],
+        vec!["--show-config", "--select=V", "--ignore=V"],
+    ] {
+        let out = run(root, &args, None);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?} wrote stdout");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no active lint rules"),
+            "{args:?}: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // An unknown rule ID stays an error on the dump path, whether it comes
+    // from a CLI override or from the configuration itself. Since rule-family
+    // prefixes, an unknown complete-looking ID is reported as a prefix that
+    // matched no rule.
+    std::fs::write(root.join("verse.toml"), "").unwrap();
+    for args in [
+        vec!["a.verse", "--dump-scopes", "--select=V9999"],
+        vec!["a.verse", "--dump-scopes", "--ignore=V9999"],
+    ] {
+        let out = run(root, &args, None);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?} printed a graph");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("\"V9999\" in select/ignore matched no registered rule"),
+            "{args:?}: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::write(root.join("verse.toml"), "[lint]\nselect=[\"V9999\"]\n").unwrap();
+    let out = run(root, &["a.verse", "--dump-scopes"], None);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        out.stdout.is_empty(),
+        "configured unknown ID printed a graph"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("\"V9999\" in select/ignore matched no registered rule"),
+        "{out:?}"
+    );
+    // A known ID is still accepted, so the refusals above are about the
+    // unknown ID rather than about the override flags themselves.
+    std::fs::write(root.join("verse.toml"), "").unwrap();
+    let out = run(root, &["a.verse", "--dump-scopes", "--select=V1001"], None);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["schemaVersion"], 1);
+}
+
 #[test]
 fn dump_discovers_the_same_files_as_a_lint_run_including_the_ignore_file() {
     // `--dump-scopes` shares discovery with a lint run, so `verse-lint.ignore`
