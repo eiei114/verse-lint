@@ -190,6 +190,89 @@ fn explain_is_inert_with_deny_warnings_and_verbose() {
 }
 
 #[test]
+fn explain_ignores_an_explicit_config_flag() {
+    // `--explain` returns before `config::resolve()` reads `--config`, so even
+    // a missing or rejected explicit configuration must not change the run.
+    let directory = tempfile::tempdir().unwrap();
+    let plain = run(directory.path(), &["--explain", "V1001"]);
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+    assert!(stdout(&plain).starts_with("V1001 TrailingWhitespace — "));
+    let missing = directory.path().join("missing.toml");
+    let broken = directory.path().join("broken.toml");
+    std::fs::write(
+        &broken,
+        "schema-version = 99\n[lint.severity]\nV2001 = \"Error\"\n",
+    )
+    .unwrap();
+    for config in [&missing, &broken] {
+        let path = config.to_str().unwrap();
+        // The fixture must be genuinely toxic: outside the explain path the
+        // same `--config` value refuses the run.
+        let sanity = run(directory.path(), &["--show-config", "--config", path]);
+        assert_eq!(sanity.status.code(), Some(2), "{path}: {sanity:?}");
+        let out = run(directory.path(), &["--explain", "V1001", "--config", path]);
+        assert_eq!(out.status, plain.status, "{path}: {out:?}");
+        assert_eq!(out.stdout, plain.stdout, "{path}: {}", stdout(&out));
+        assert!(out.stderr.is_empty(), "{path}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn explain_ignores_an_explicit_stdin_filepath_flag() {
+    // `--stdin-filepath` anchors configuration discovery for stdin runs; the
+    // explain path never resolves it, even when it points into a directory
+    // whose `verse.toml` would reject a normal run.
+    let directory = tempfile::tempdir().unwrap();
+    let nested = directory.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(
+        nested.join("verse.toml"),
+        "schema-version = 99\n[lint.severity]\nV2001 = \"Error\"\n",
+    )
+    .unwrap();
+    let plain = run(directory.path(), &["--explain", "V1001"]);
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+    assert!(stdout(&plain).starts_with("V1001 TrailingWhitespace — "));
+    for filepath in [nested.join("a.verse"), directory.path().join("gone.verse")] {
+        let path = filepath.to_str().unwrap();
+        let out = run(
+            directory.path(),
+            &["--explain", "V1001", "--stdin-filepath", path],
+        );
+        assert_eq!(out.status, plain.status, "{path}: {out:?}");
+        assert_eq!(out.stdout, plain.stdout, "{path}: {}", stdout(&out));
+        assert!(out.stderr.is_empty(), "{path}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn explicit_config_does_not_mask_an_unknown_explain_id() {
+    // A bad explicit `--config` must not replace the explain refusal: the
+    // unknown-rule error still exits 2 with no document.
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing.toml");
+    let out = run(
+        directory.path(),
+        &["--explain", "V9999", "--config", missing.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        out.stdout.is_empty(),
+        "a refused explain must print no document: {}",
+        stdout(&out)
+    );
+    let error = stderr(&out);
+    assert!(
+        error.contains("matched no registered rule"),
+        "the unknown-rule message must survive --config: {error}"
+    );
+    assert!(
+        error.contains("V9999"),
+        "the message must name the rejected entry: {error}"
+    );
+}
+
+#[test]
 fn explain_is_help_visible_and_inert_with_color() {
     let directory = tempfile::tempdir().unwrap();
     let help = stdout(&run(directory.path(), &["--help"]));

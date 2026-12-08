@@ -578,8 +578,9 @@ fn explicit_config_wins_over_the_virtual_stdin_path() {
     assert!(line.contains("0 pattern(s), 0 effective"), "{line}");
 }
 
-/// `--show-config` is the only exemption: a normal run keeps rejecting
-/// `--stdin-filepath` without stdin `-`, with the message it has always used.
+/// `--show-config` and `--explain` are the only exemptions: a normal run keeps
+/// rejecting `--stdin-filepath` without stdin `-`, with the message it has
+/// always used.
 #[test]
 fn stdin_filepath_without_stdin_stays_rejected_outside_show_config() {
     let dir = virtual_path_tree();
