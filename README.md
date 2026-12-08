@@ -173,7 +173,9 @@ naming it fails with exit 2 — use `--ignore`. `--fix` deletes the reported tai
 and leaves the one terminator that ends the last content line byte-identical, so
 a CRLF file keeps CRLF and a BOM stays first; a whitespace-only trailing line
 stays V1001's finding, a terminator inside a comment or string is never reached,
-and a file that does not select V1005 is never rewritten. See [V1005][v1005].
+and a file that does not select V1005 keeps that tail — an unselected V1005
+plans no edit, though another selected rule can still rewrite the file. See
+[V1005][v1005].
 V2001 line length, V2002 bare TODO comments and V2003 mixed LF/CRLF line endings
 are opt-in warnings: V2003 reports one finding for a file that contains both
 terminator styles, anchored at the first terminator that differs from the file's

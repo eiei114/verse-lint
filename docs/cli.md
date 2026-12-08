@@ -217,8 +217,9 @@ content line byte-identical, so a CRLF file keeps CRLF and a BOM stays first;
 `--fix --diff` previews that edit and writes nothing. The tail the rule does not
 report is the tail the fix does not touch: a whitespace-only trailing line stays
 V1001's finding, a terminator inside a comment or string belongs to its protected
-token, and a file that does not select V1005 is never rewritten. See
-[V1005](rules/v1005.md) and [safe fixes](fixes.md).
+token, and a file that does not select V1005 keeps that tail — an unselected
+V1005 plans no edit, though another selected rule can still rewrite the file.
+See [V1005](rules/v1005.md) and [safe fixes](fixes.md).
 
 ### V1004 space-indent-width
 
