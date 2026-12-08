@@ -138,7 +138,7 @@ impl Cli {
                     .into(),
             );
         }
-        if self.stdin_filepath.is_some() && !stdin && !self.show_config {
+        if self.stdin_filepath.is_some() && !stdin && !self.show_config && self.explain.is_none() {
             return Err("--stdin-filepath requires stdin '-'".into());
         }
         if self.dump_scopes || self.semantic_coverage {
