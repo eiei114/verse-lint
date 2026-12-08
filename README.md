@@ -169,8 +169,11 @@ alone. Exactly one final terminator is clean; two or more produce one finding pe
 file covering the excess tail to end of file, empty/BOM-only/whitespace-only files
 stay clean, and terminators inside a string or comment never count because the
 check reads the token stream. It is file-level like V1002, so a line directive
-naming it fails with exit 2 — use `--ignore` — and `--fix` never touches it. See
-[V1005][v1005].
+naming it fails with exit 2 — use `--ignore`. `--fix` deletes the reported tail
+and leaves the one terminator that ends the last content line byte-identical, so
+a CRLF file keeps CRLF and a BOM stays first; a whitespace-only trailing line
+stays V1001's finding, a terminator inside a comment or string is never reached,
+and a file that does not select V1005 is never rewritten. See [V1005][v1005].
 V2001 line length, V2002 bare TODO comments and V2003 mixed LF/CRLF line endings
 are opt-in warnings: V2003 reports one finding for a file that contains both
 terminator styles, anchored at the first terminator that differs from the file's
@@ -198,9 +201,9 @@ did not see everything.
 `[lint.severity]`
 can promote or demote a registered rule per project (`"error"`/`"warning"` only);
 unknown IDs or values exit 2. It changes severity only, so a promoted rule still
-has to be selected. Safe fixes
-only remove unprotected trailing trivia and add a final newline; they never
-guess tab widths, rename symbols or reflow comments. Use version control and
+has to be selected. Safe fixes only remove unprotected trailing trivia, add a
+final newline and drop excess final blank lines; they never guess tab widths,
+rename symbols or reflow comments. Use version control and
 avoid simultaneous editor/UEFN saves during `--fix`. `--fix --diff` prints the
 unified diff of exactly those edits and writes nothing, so the preview can run
 in CI or an unfamiliar checkout; stdout then carries only the diff and the

@@ -4,8 +4,8 @@ Shared toolchain contract version **1**. Eleven rules and
 [suppression](suppressions.md) are implemented. Defaults are V1001/V1002/V1003;
 V1004/V1005 and V2001/V2002/V2003 are opt-in warnings, and V3001/V3002/V3003 are
 opt-in semantic rules that read the [scope graph](semantic-model.md). `--fix`
-applies only validated V1001/V1002 edits using guarded Windows replacement; see
-[fixes](fixes.md).
+applies only validated V1001/V1002/V1005 edits using guarded Windows
+replacement; see [fixes](fixes.md).
 [SARIF
 2.1.0](sarif.md) is supported and schema-validated, and `--output-format github`
 emits GitHub Actions annotations for a pull-request job. Compiler/UEFN acceptance
@@ -210,8 +210,15 @@ so the two never describe one line.
 It is **file-level** like V1002: a `disable-line` or `disable-next-line`
 directive naming it fails with exit 2 ("file-level V1005 cannot be suppressed
 by a line directive; use config ignore"), whether or not it is selected. Use
-`--ignore V1005` / `[lint] ignore` instead. `--fix` never touches it, because
-removing a tail rewrites bytes outside any finding the author marked.
+`--ignore V1005` / `[lint] ignore` instead.
+
+`--fix` deletes the reported tail, leaving the one terminator that ends the last
+content line byte-identical, so a CRLF file keeps CRLF and a BOM stays first;
+`--fix --diff` previews that edit and writes nothing. The tail the rule does not
+report is the tail the fix does not touch: a whitespace-only trailing line stays
+V1001's finding, a terminator inside a comment or string belongs to its protected
+token, and a file that does not select V1005 is never rewritten. See
+[V1005](rules/v1005.md) and [safe fixes](fixes.md).
 
 ### V1004 space-indent-width
 
@@ -358,7 +365,7 @@ required in the same release.
 ## Fix preview with `--fix --diff`
 
 `--fix --diff` runs the complete safe-fix pipeline — candidate collection, span
-and hash validation, reparse, token/structure comparison and one-pass convergence
+and hash validation, reparse, token/structure comparison and bounded convergence
 — and then prints the planned change instead of writing it. No byte of any file
 changes, `summary.filesChanged` stays `0`, and the plan is the same one a write
 run would apply. See [safe fixes](fixes.md#preview-with---fix---diff) for the

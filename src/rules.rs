@@ -197,13 +197,14 @@ pub const REGISTRY: [Rule; 11] = [
     },
     // `V1005` also sorts inside the V1 family and is appended for the same
     // `ruleIndex` reason. It reads only trailing trivia, so it needs no new
-    // grammar, scanner snapshot or semantic model.
+    // grammar, scanner snapshot or semantic model, and its fix deletes only the
+    // reported tail (see `fix::edits`).
     Rule {
         id: "V1005",
         name: "ExcessFinalBlankLines",
         severity: Severity::Warning,
         message: "File ends with excess blank lines",
-        fixable: false,
+        fixable: true,
         selected_by_default: false,
     },
 ];
@@ -846,7 +847,7 @@ mod tests {
         (V1002, "MissingFinalNewline", "error", true, true),
         (V1003, "TabIndentation", "error", false, true),
         (V1004, "SpaceIndentWidth", "warning", false, false),
-        (V1005, "ExcessFinalBlankLines", "warning", false, false),
+        (V1005, "ExcessFinalBlankLines", "warning", true, false),
         (V2001, "LineTooLong", "warning", false, false),
         (V2002, "BareTodoComment", "warning", false, false),
         (V2003, "MixedLineEndings", "warning", false, false),
@@ -1245,7 +1246,7 @@ mod tests {
         assert_eq!(diagnostic.range.start.column, 1);
         assert_eq!(diagnostic.range.end.line, 4);
         assert_eq!(diagnostic.range.end.column, 1);
-        assert!(!diagnostic.fixable);
+        assert!(diagnostic.fixable);
         let unselected = lint_with(
             &source,
             "blank.verse",

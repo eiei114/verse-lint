@@ -163,7 +163,7 @@ fn a_suppressed_finding_keeps_one_scope_line_on_stderr() {
     );
 }
 #[test]
-fn fixes_only_two_safe_rules_and_preserves_bom_crlf_protected_bytes_and_mtime() {
+fn fixes_only_the_default_safe_rules_and_preserves_bom_crlf_protected_bytes_and_mtime() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("日本語 😀.verse");
     fs::write(&p, "\u{feff}A:=\"日😀\"  \r\n# comment  ").unwrap();
