@@ -399,7 +399,9 @@ of files a write run would commit. A preview writes nothing, so that second
 number is the plan's and `summary.filesChanged` stays `0`. A file whose finding
 has no safe edit is analysed, reported as a diagnostic and never counted as a
 change; the same line reports `checked 0 file(s), would change 0` for a run with
-no eligible source, which keeps its documented exit 2.
+no eligible source, which keeps its documented exit 2. A nonzero suppressed count
+follows on its own line, `suppressed 1 diagnostic(s)`, so the scope is never
+stated twice.
 
 Six combinations are rejected with exit 2 before any source is analysed, and
 none of them changes a file:
@@ -462,8 +464,9 @@ describe no behaviour this section does not define.
   the run committed — or, with `--fix --diff`, would commit, where the line reads
   `checked 8 file(s), would change 3`. A refused file is an execution error of
   its own and is never a change, and a run with no eligible source keeps its
-  documented exit 2 and prints `checked 0 file(s), changed 0`. Text mode
-  additionally reports a nonzero `suppressed` count on stderr.
+  documented exit 2 and prints `checked 0 file(s), changed 0`. That scope line is
+  the only one: text mode still reports a nonzero suppressed count, but as its
+  own line, `suppressed 3 diagnostic(s)`, so no run states two scopes.
 - Partial inspection retains diagnostics from successfully analyzed files but
   exits 2. Otherwise errors (or warnings with deny-warnings) exit 1; clean is 0.
   Failure to write stdout also exits 2.

@@ -66,8 +66,18 @@ pub fn run(
     // be) committed, so a refused file — already an execution error of its own —
     // is never counted as a change. A preview writes nothing, which is why its
     // count is the plan's and `summary.files_changed` stays the documented 0.
-    let verb = if mode.preview { "would change" } else { "changed" };
-    eprintln!("checked {} file(s), {verb} {changed}", report.summary.files_checked);
+    let verb = if mode.preview {
+        "would change"
+    } else {
+        "changed"
+    };
+    eprintln!(
+        "checked {} file(s), {verb} {changed}",
+        report.summary.files_checked
+    );
+    // This is the run's one scope line. Text mode still reports a suppressed
+    // count, but only as that count, never as a second `checked … changed …`.
+    report.scope_reported = true;
 }
 
 /// Collect one validated plan per readable file. A failure before the write
