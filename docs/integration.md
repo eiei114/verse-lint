@@ -37,9 +37,9 @@ prints execution errors on stderr in every format (in JSON they also appear in
 or a job worthless.
 
 A hook or a task never rewrites your files unless you add `--fix` yourself.
-`--fix` is a write run, not a formatter: it applies validated V1001/V1002 edits
-through the guarded Windows writer described in [safe fixes](fixes.md). Preview
-it with `--fix --diff` before wiring it into anything automatic.
+`--fix` is a write run, not a formatter: it applies validated V1001/V1002/V1005
+edits through the guarded Windows writer described in [safe fixes](fixes.md).
+Preview it with `--fix --diff` before wiring it into anything automatic.
 
 ## Editor: a VS Code task with a problem matcher
 

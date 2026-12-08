@@ -204,7 +204,7 @@ fn driver_rule_metadata_matches_docs_defaults_and_selection_order() {
         ("V1002", "MissingFinalNewline", "error", true, true),
         ("V1003", "TabIndentation", "error", false, true),
         ("V1004", "SpaceIndentWidth", "warning", false, false),
-        ("V1005", "ExcessFinalBlankLines", "warning", false, false),
+        ("V1005", "ExcessFinalBlankLines", "warning", true, false),
         ("V2001", "LineTooLong", "warning", false, false),
         ("V2002", "BareTodoComment", "warning", false, false),
         ("V2003", "MixedLineEndings", "warning", false, false),

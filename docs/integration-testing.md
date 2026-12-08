@@ -202,8 +202,11 @@ external corpus. It rebuilds the binary from the merge base with the base branch
 rebuilds HEAD, and requires identical stdout, stderr and exit codes for
 every source in `tests/fixtures/baseline/` in text, JSON and SARIF, plus
 whole-corpus and stdin runs. Text and JSON are byte-exact; a SARIF document may
-differ only by an added registry-derived `tool.driver.rules` entry, recorded as
-`sarifDriverRuleAdded` in the report. It runs inside `scripts/verify.ps1`, so it
+differ only by registry-derived `tool.driver.rules` metadata — an added rule
+entry, or a rule entry flipped to fixable in `properties.fixable` together with
+the help sentence the renderer derives from it — recorded as
+`sarifDriverRuleAdded` / `sarifFixableFlagChanges` in the report. It runs inside
+`scripts/verify.ps1`, so it
 gates every Windows verification. Override the baseline explicitly when history
 is shallow or the slice intentionally changes output:
 

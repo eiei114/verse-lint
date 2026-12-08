@@ -19,10 +19,10 @@ alpha.
   V3003 variable shadowing (opt-in warnings). Each rule has a document under
   `docs/rules/`.
 - V1004 space-indent-width and V1005 excess-final-blank-lines, two more opt-in
-  V1 warnings with no safe fix. V1004 checks space indentation against
-  `[lint] indent-width` (default 4, never inferred from the file); V1005
-  reports blank lines left after the last content line and needs no
-  configuration beyond selection.
+  V1 warnings. V1004 checks space indentation against
+  `[lint] indent-width` (default 4, never inferred from the file) and has no safe
+  fix; V1005 reports blank lines left after the last content line, needs no
+  configuration beyond selection, and `--fix` deletes the reported tail.
 - V2003 mixed-line-endings, an opt-in warning that reports one finding when a
   file mixes LF and CRLF terminators; it needs no configuration beyond
   selection.
@@ -76,9 +76,15 @@ alpha.
 - `verse-lint.ignore`, a project-level exclusion list read from the
   configuration root only, combined with `[files] exclude` as a union.
   `--no-ignore-file` skips it for one run.
-- Guarded Windows safe fixes for V1001 and V1002 only, with staged writes,
+- Guarded Windows safe fixes for V1001, V1002 and V1005 only, with staged writes,
   backup-backed replacement and revalidation of identity, attributes and bytes.
   Fixes refuse rather than guess tab widths, rename symbols or reflow comments.
+- A safe-fix plan iterates to a bounded fixed point instead of stopping after one
+  pass, so two rules whose edits meet in one tail converge in a single `--fix`
+  run: V1001 emptying a final whitespace-only line leaves the empty line V1005
+  reports, and the next pass removes it. Every pass is revalidated against the
+  original document, and a plan that exceeds the bound is refused, so nothing is
+  written for that file.
 - A fix run reports its own scope on stderr, in every output format:
   `checked N file(s), changed M` after a `--fix` write pass and
   `checked N file(s), would change M` after a `--fix --diff` preview, so a CI log

@@ -2,7 +2,8 @@
 //! holds more than one line terminator with only empty lines between.
 //!
 //! The rule is file-level like V1002, so a line directive cannot suppress it,
-//! and it is read-only: `--fix` never touches it.
+//! and it is fixable: `--fix` deletes the reported tail and leaves the one
+//! terminator that ends the last content line byte-identical.
 use serde_json::Value;
 use std::{
     fs,
@@ -16,6 +17,17 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+/// The stdout of a `--fix --diff` preview, which owns stdout in that mode.
+fn preview(root: &Path, args: &[&str]) -> (i32, String) {
+    let mut full = args.to_vec();
+    full.extend_from_slice(&["--fix", "--diff"]);
+    let out = run(root, &full);
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout.clone()).unwrap_or_else(|e| panic!("{e}: {out:?}")),
+    )
 }
 
 fn json(root: &Path, args: &[&str]) -> (i32, Value) {
@@ -45,7 +57,7 @@ fn findings(report: &Value) -> Vec<(u64, u64, u64, u64)> {
         .filter(|diagnostic| diagnostic["ruleId"] == "V1005")
         .map(|diagnostic| {
             assert_eq!(diagnostic["severity"], "warning", "{report}");
-            assert_eq!(diagnostic["fixable"], false, "{report}");
+            assert_eq!(diagnostic["fixable"], true, "{report}");
             assert_eq!(
                 diagnostic["message"], "File ends with excess blank lines",
                 "{report}"
@@ -251,49 +263,201 @@ fn the_rule_is_off_by_default_and_reached_by_every_documented_selection() {
     assert_eq!(findings(&denied), [(2, 3, 7, 1)]);
 }
 
+/// `--fix` deletes the reported tail and keeps exactly one final terminator, in
+/// the style the file already used. Windows-only, because committing bytes needs
+/// the Windows replacement adapter; `src/fix.rs` plans the same bytes on every
+/// platform.
+#[cfg(windows)]
 #[test]
-fn fix_leaves_the_file_unchanged_and_the_finding_still_reported() {
-    let dir = project("main.verse", ONE_BLANK_LF);
+fn fix_removes_the_tail_and_a_second_run_changes_nothing() {
+    for (bytes, expected) in [
+        (&b"A := 1\n\n"[..], &b"A := 1\n"[..]),
+        (b"A := 1\n\n\n\n".as_slice(), b"A := 1\n".as_slice()),
+        // A CRLF file keeps CRLF: the surviving terminator is never rewritten.
+        (b"A := 1\r\n\r\n".as_slice(), b"A := 1\r\n".as_slice()),
+        (
+            b"A := 1\r\n\r\n\r\n\r\n".as_slice(),
+            b"A := 1\r\n".as_slice(),
+        ),
+        // A BOM stays first.
+        (
+            b"\xef\xbb\xbfA := 1\n\n".as_slice(),
+            b"\xef\xbb\xbfA := 1\n".as_slice(),
+        ),
+        // A final comment line is content and anchors the tail after itself.
+        (
+            b"A := 1\n# note\n\n".as_slice(),
+            b"A := 1\n# note\n".as_slice(),
+        ),
+    ] {
+        let dir = project("main.verse", bytes);
+        let out = run(
+            dir.path(),
+            &[
+                "main.verse",
+                "--select",
+                "V1005",
+                "--fix",
+                "--output-format=json",
+            ],
+        );
+        // A fixed warning exits 0, and the tail is gone.
+        assert_eq!(out.status.code(), Some(0), "{bytes:?}: {out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["summary"]["filesChanged"], 1, "{bytes:?}: {report}");
+        // The reported findings describe the saved source, which has no tail.
+        assert!(findings(&report).is_empty(), "{bytes:?}: {report}");
+        assert_eq!(
+            fs::read(dir.path().join("main.verse")).unwrap(),
+            expected,
+            "{bytes:?}"
+        );
+
+        // Idempotence: the saved file reports no V1005 finding and a second run
+        // writes nothing.
+        let again = run(
+            dir.path(),
+            &[
+                "main.verse",
+                "--select",
+                "V1005",
+                "--fix",
+                "--output-format=json",
+            ],
+        );
+        assert_eq!(again.status.code(), Some(0), "{bytes:?}: {again:?}");
+        let report: Value = serde_json::from_slice(&again.stdout).unwrap();
+        assert!(findings(&report).is_empty(), "{bytes:?}: {report}");
+        assert_eq!(report["summary"]["filesChanged"], 0, "{bytes:?}: {report}");
+        assert_eq!(
+            fs::read(dir.path().join("main.verse")).unwrap(),
+            expected,
+            "{bytes:?}"
+        );
+    }
+}
+
+/// V1001 emptying a whitespace-only last line leaves exactly the empty line
+/// V1005 reports, so one run has to converge both edits instead of refusing the
+/// file. Windows-only for the same reason as the write test above.
+#[cfg(windows)]
+#[test]
+fn fix_converges_the_whitespace_and_tail_edits_in_one_run() {
+    for bytes in [
+        &b"A := 1\n  \n"[..],
+        b"A := 1\n\n  \n".as_slice(),
+        b"A := 1  \n\n".as_slice(),
+    ] {
+        let dir = project("main.verse", bytes);
+        let out = run(
+            dir.path(),
+            &[
+                "main.verse",
+                "--select",
+                "V1001,V1005",
+                "--fix",
+                "--output-format=json",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0), "{bytes:?}: {out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["summary"]["filesChanged"], 1, "{bytes:?}: {report}");
+        assert!(findings(&report).is_empty(), "{bytes:?}: {report}");
+        assert_eq!(
+            fs::read(dir.path().join("main.verse")).unwrap(),
+            b"A := 1\n",
+            "{bytes:?}"
+        );
+    }
+
+    // With V1005 unselected the same file keeps its now-empty last line: the
+    // whitespace fix alone is unchanged by this rule becoming fixable.
+    let dir = project("main.verse", b"A := 1\n  \n");
     let out = run(
         dir.path(),
         &[
             "main.verse",
             "--select",
-            "V1005",
+            "V1001",
             "--fix",
             "--output-format=json",
         ],
     );
-    // A warning that survives a fix run exits 0, and the bytes did not move.
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(
-        fs::read(dir.path().join("main.verse")).unwrap(),
-        ONE_BLANK_LF
-    );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(findings(&report), [(2, 3, 7, 1)], "{report}");
-    assert_eq!(report["summary"]["filesChanged"], 0, "{report}");
-
-    // The preview mode states the same thing: no planned edit and no diff.
-    let preview = run(
-        dir.path(),
-        &["main.verse", "--select", "V1005", "--fix", "--diff"],
-    );
-    assert_eq!(preview.status.code(), Some(0), "{preview:?}");
-    assert_eq!(String::from_utf8(preview.stdout).unwrap(), "");
-    assert_eq!(
-        fs::read(dir.path().join("main.verse")).unwrap(),
-        ONE_BLANK_LF
-    );
-
-    // The default family has nothing fixable here either, so the file stays put
-    // even when V1001 and V1002 are the ones that could write.
-    let dir = project("main.verse", b"A := 1\n\n");
-    let out = run(dir.path(), &["main.verse", "--fix", "--output-format=json"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
         fs::read(dir.path().join("main.verse")).unwrap(),
         b"A := 1\n\n"
+    );
+}
+
+/// The preview renders the same tail rewrite, writes nothing and exits with the
+/// ordinary preview code. The CR of a CRLF source is display-only, as
+/// `docs/fixes.md` documents, and the bytes on disk keep it.
+#[test]
+fn the_preview_renders_the_tail_rewrite_and_writes_nothing() {
+    for (bytes, expected) in [
+        (
+            &b"A := 1\n\n"[..],
+            "--- a/main.verse\n+++ b/main.verse\n@@ -1,2 +1,1 @@\n A := 1\n-\n",
+        ),
+        (
+            b"A := 1\r\n\r\n\r\n".as_slice(),
+            "--- a/main.verse\n+++ b/main.verse\n@@ -1,3 +1,1 @@\n A := 1\n-\n-\n",
+        ),
+        (
+            b"A := 1\n# note\n\n".as_slice(),
+            "--- a/main.verse\n+++ b/main.verse\n@@ -1,3 +1,2 @@\n A := 1\n # note\n-\n",
+        ),
+    ] {
+        let dir = project("main.verse", bytes);
+        let (code, diff) = preview(dir.path(), &["main.verse", "--select", "V1005"]);
+        assert_eq!(code, 0, "{bytes:?}: {diff}");
+        assert_eq!(diff, expected, "{bytes:?}");
+        assert_eq!(
+            fs::read(dir.path().join("main.verse")).unwrap(),
+            bytes,
+            "{bytes:?}: a preview writes nothing"
+        );
+    }
+}
+
+/// The tails the rule does not report are the tails the fix does not touch, and a
+/// rule the run did not select never rewrites a byte: fixability follows
+/// selection, and severity follows neither.
+#[test]
+fn protected_whitespace_only_and_unselected_tails_are_left_alone() {
+    for bytes in [
+        // A blank line inside a block comment belongs to its protected token.
+        &b"f():void =\n    Print(\"x\")\n<# x\n\ny #>\n"[..],
+        // A whitespace-only trailing line is V1001's finding, not V1005's.
+        b"A := 1\n  \n".as_slice(),
+        b"A := 1\n\n  \n".as_slice(),
+        // Already clean, and content-free.
+        b"A := 1\n".as_slice(),
+        b"\n\n".as_slice(),
+    ] {
+        let dir = project("main.verse", bytes);
+        let (code, diff) = preview(dir.path(), &["main.verse", "--select", "V1005"]);
+        assert_eq!(code, 0, "{bytes:?}: {diff}");
+        assert_eq!(diff, "", "{bytes:?}: no planned edit means no diff");
+        assert_eq!(
+            fs::read(dir.path().join("main.verse")).unwrap(),
+            bytes,
+            "{bytes:?}"
+        );
+    }
+
+    // The default family does not select V1005, so a write run leaves the tail
+    // alone and reports no V1005 finding.
+    let dir = project("main.verse", ONE_BLANK_LF);
+    let out = run(dir.path(), &["main.verse", "--fix", "--output-format=json"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(findings(&report).is_empty(), "{report}");
+    assert_eq!(report["summary"]["filesChanged"], 0, "{report}");
+    assert_eq!(
+        fs::read(dir.path().join("main.verse")).unwrap(),
+        ONE_BLANK_LF
     );
 }
 
@@ -326,6 +490,23 @@ fn line_suppression_is_forbidden_for_the_file_level_rule() {
         }
     }
 
+    // A fix run refuses the same way: the directive is an execution error, so no
+    // plan is built, no diff is printed and no byte moves.
+    for source in [
+        &b"# verse-lint: disable-next-line V1005 -- deliberate\r\nA := 1\n\n"[..],
+        b"A := 1 # verse-lint: disable-line V1005 -- deliberate\n\n",
+    ] {
+        let dir = project("main.verse", source);
+        let (code, diff) = preview(dir.path(), &["main.verse", "--select", "V1005"]);
+        assert_eq!(code, 2, "{source:?}: {diff}");
+        assert_eq!(diff, "", "{source:?}: a refused run prints no diff");
+        assert_eq!(
+            fs::read(dir.path().join("main.verse")).unwrap(),
+            source,
+            "{source:?}"
+        );
+    }
+
     // The documented alternative removes the rule for the whole project.
     let dir = project("main.verse", ONE_BLANK_LF);
     let (code, report) = json(
@@ -352,6 +533,15 @@ fn severity_override_and_sarif_metadata_follow_the_shared_plumbing() {
     assert_eq!(report["summary"]["errors"], 1, "{report}");
     assert_eq!(report["summary"]["warnings"], 0, "{report}");
 
+    // Severity never disables a safe fix: the promoted rule still plans its edit,
+    // and the preview exits 0 because the candidate it describes has no finding.
+    let (code, diff) = preview(dir.path(), &["main.verse"]);
+    assert_eq!(code, 0, "{diff}");
+    assert_eq!(
+        diff,
+        "--- a/main.verse\n+++ b/main.verse\n@@ -1,2 +1,1 @@\n A := 1\n-\n"
+    );
+
     let sarif: Value =
         serde_json::from_slice(&run(dir.path(), &["main.verse", "--output-format=sarif"]).stdout)
             .unwrap();
@@ -364,7 +554,7 @@ fn severity_override_and_sarif_metadata_follow_the_shared_plumbing() {
     assert_eq!(descriptor["name"], "ExcessFinalBlankLines");
     assert_eq!(descriptor["defaultConfiguration"]["level"], "warning");
     assert_eq!(descriptor["defaultConfiguration"]["enabled"], false);
-    assert_eq!(descriptor["properties"]["fixable"], false);
+    assert_eq!(descriptor["properties"]["fixable"], true);
     assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
     let index = sarif["runs"][0]["results"][0]["ruleIndex"]
         .as_u64()
@@ -373,6 +563,24 @@ fn severity_override_and_sarif_metadata_follow_the_shared_plumbing() {
         sarif["runs"][0]["tool"]["driver"]["rules"][index]["id"],
         "V1005"
     );
+}
+
+/// `--explain` reads the same registry entry as JSON and SARIF, so its summary
+/// line and the embedded document have to advertise the safe fix too.
+#[test]
+fn explain_reports_the_safe_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["--explain", "V1005"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.starts_with(
+            "V1005 ExcessFinalBlankLines — default: off; default severity: warning; safe fix: yes"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("## Safe fix"), "{text}");
+    assert!(!text.contains("no safe fix"), "{text}");
 }
 
 #[test]
@@ -438,17 +646,32 @@ fn an_unanalysable_file_gets_an_execution_error_and_no_v1005() {
     }
 }
 
-/// The documents have to name the rule, its off-by-default warning contract and
-/// its file-level suppression refusal, because those are the whole slice.
+/// The documents have to name the rule, its off-by-default warning contract, its
+/// safe fix and its file-level suppression refusal, because those are the slice.
 #[test]
 fn the_documents_state_the_rule_contract() {
     let rule = include_str!("../docs/rules/v1005.md");
     assert!(rule.contains("**not** selected by default"), "{rule}");
-    assert!(rule.contains("**no safe fix**"), "{rule}");
+    assert!(rule.contains("**safe fix available**"), "{rule}");
+    assert!(
+        !rule.contains("no safe fix"),
+        "the rule document must not still refuse a fix: {rule}"
+    );
     assert!(rule.contains("file-level"), "{rule}");
     let index = include_str!("../docs/rules.md");
     assert!(index.contains("](rules/v1005.md)"), "{index}");
-    assert!(index.contains("| Off | warning | None |"), "{index}");
+    let row = index
+        .lines()
+        .find(|line| line.starts_with("| [V1005 "))
+        .unwrap_or_else(|| panic!("docs/rules.md lost the V1005 row: {index}"));
+    assert!(row.contains("| Off | warning |"), "{row}");
+    assert!(
+        !row.contains("| None |"),
+        "the V1005 row must name its safe fix: {row}"
+    );
+    // The fix contract document lists the rules `--fix` may change.
+    let fixes = include_str!("../docs/fixes.md");
+    assert!(fixes.contains("V1001/V1002/V1005"), "{fixes}");
     let cli = include_str!("../docs/cli.md");
     assert!(cli.contains("V1005"), "{cli}");
     // Comments and code are content: the anchor is the last non-trivia token,

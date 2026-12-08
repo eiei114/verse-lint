@@ -195,17 +195,21 @@ selection, plus whole-corpus and stdin runs. A mismatch prints the differing
 bytes and fails the script.
 
 Text and JSON comparisons are byte-exact. SARIF output cannot be, because
-`runs[].tool.driver.rules` is derived from the live rule registry, so a slice
-that registers a rule gains one driver entry in every SARIF document. A SARIF
-case is therefore accepted when that is the *only* difference: with the
+`runs[].tool.driver.rules` is derived from the live rule registry: a slice that
+registers a rule gains one driver entry in every SARIF document, and a slice
+that makes a registered rule fixable changes that rule's `properties.fixable`
+and the closing sentence of its `help.text`. A SARIF case is therefore accepted
+when one of those registry-derived changes is the *only* difference: with the
 driver-rule list removed from both documents every remaining field must be
 identical, every rule the baseline emitted must reappear byte-for-byte
-unchanged, and at least one rule must have been added. The acceptance relaxes
-the stdout comparison and nothing else — a different exit code or any stderr
-difference still fails — and it is recorded per case in the report as
-`sarifDriverRuleAdded`, whose total is `sarifDriverRuleAdditionCount`. The
-accept/reject condition itself is exercised by `-SelfTest`, which
-`scripts/verify.ps1` runs first.
+unchanged (a flipped rule may differ only in `false` -> `true` `fixable` and in
+the help sentence the renderer derives from it), and at least one rule must have
+been added or flipped. The acceptance relaxes the stdout comparison and nothing
+else — a different exit code or any stderr difference still fails — and it is
+recorded per case in the report as `sarifDriverRuleAdded` and
+`sarifFixableFlagChanges`, whose totals are `sarifDriverRuleAdditionCount` and
+`sarifFixableFlagChangeCount`. Both accept/reject conditions are exercised by
+`-SelfTest`, which `scripts/verify.ps1` runs first.
 
 `scripts/verify.ps1` runs that script, so a regression cannot reach a green
 Windows verification path, and `ci.yml` checks out full history so the merge
