@@ -15,16 +15,22 @@
 # regression cannot reach a green Windows verification path.
 #
 # One narrow exception exists because it is not a regression: SARIF
-# `runs[].tool.driver.rules` is derived from the live registry, so a slice that
-# registers a rule necessarily gains one driver entry in every SARIF document.
-# A SARIF case is therefore accepted when it differs in exactly that way and
+# `runs[].tool.driver.rules` is derived from the live registry. A slice that
+# registers a rule gains one driver entry in every SARIF document, and a slice
+# that makes a registered rule fixable changes that rule's `properties.fixable`
+# and the closing sentence of its `help.text`. A SARIF case is therefore accepted
+# when one of those two registry-derived changes is the whole difference and
 # nothing else: with the registry-derived rule list removed from both documents
 # every field must still be identical, every rule the baseline emitted must
-# appear byte-for-byte unchanged, and at least one rule must have been added.
-# A changed existing rule, a changed result, region, artifact, invocation or
-# count, a different exit code or any stderr difference still fails, and every
-# text and JSON comparison stays byte-exact. The acceptance is recorded per case
-# in the report as `sarifDriverRuleAdded`.
+# appear byte-for-byte unchanged apart from an accepted `fixable` flip, and at
+# least one such addition or flip must explain the difference. A flipped rule
+# only changes `false` -> `true`, its `help.text` must be the baseline sentence
+# for a fixable rule, and every other field of that entry stays identical. Any
+# other change to an existing rule, a changed result, region, artifact,
+# invocation or count, a different exit code or any stderr difference still
+# fails, and every text and JSON comparison stays byte-exact. The acceptance is
+# recorded per case in the report as `sarifDriverRuleAdded` and
+# `sarifFixableFlagChanges`.
 #
 # Local artifact: the JSON report under `target/verification/baseline-parity/`
 # is not committed.
@@ -39,6 +45,54 @@ param(
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
+
+# The two closing sentences `src/sarif.rs` derives from a rule's `fixable` flag,
+# and the only driver-rule fields a registry flip may therefore change.
+$script:NoFixHelp = 'No automatic fix.'
+$script:FixableHelp = 'The CLI can apply this safe fix after validation; this SARIF contains no edit suggestions.'
+
+# One driver-rule entry exactly as the SARIF renderer emits it, so the flip
+# decision can be exercised on documents that were never built.
+function New-DriverRule {
+    param(
+        [bool]$Fixable,
+        [string]$Level = 'warning',
+        [string]$Name = 'ExcessFinalBlankLines',
+        [string]$ShortDescription = 'File ends with excess blank lines',
+        [string[]]$Tags = @('style')
+    )
+    $sentence = if ($Fixable) { $script:FixableHelp } else { $script:NoFixHelp }
+    return [pscustomobject]@{
+        id                   = 'V1005'
+        name                 = $Name
+        shortDescription     = [pscustomobject]@{ text = $ShortDescription }
+        help                 = [pscustomobject]@{ text = "$ShortDescription; see docs/rules/v1005.md. $sentence" }
+        defaultConfiguration = [pscustomobject]@{ level = $Level; enabled = $false }
+        properties           = [pscustomobject]@{ tags = @($Tags); fixable = $Fixable }
+    }
+}
+
+# A slice may flip a registered rule to fixable. That boolean reaches SARIF in
+# exactly two places: `properties.fixable` and the closing sentence of
+# `help.text`. A changed existing driver rule is accepted only when those two are
+# the whole difference and the flag went false -> true, so id, name, description,
+# level, enabled and tags still have to match byte for byte.
+function Test-RegistryFixableFlip {
+    param([object]$Before, [object]$After)
+    if ($Before.properties.fixable -ne $false -or $After.properties.fixable -ne $true) { return $false }
+    $help = "$($Before.help.text)"
+    if (-not $help.EndsWith($script:NoFixHelp)) { return $false }
+    $expected = $help.Substring(0, $help.Length - $script:NoFixHelp.Length) + $script:FixableHelp
+    if ("$($After.help.text)" -ne $expected) { return $false }
+    # Blank the two permitted fields, then require everything else to be equal.
+    $beforeRest = $Before | ConvertTo-Json -Depth 100 -Compress | ConvertFrom-Json
+    $afterRest = $After | ConvertTo-Json -Depth 100 -Compress | ConvertFrom-Json
+    $beforeRest.help.text = ''
+    $afterRest.help.text = ''
+    $beforeRest.properties.fixable = $false
+    $afterRest.properties.fixable = $false
+    return (($beforeRest | ConvertTo-Json -Depth 100 -Compress) -eq ($afterRest | ConvertTo-Json -Depth 100 -Compress))
+}
 
 # The accept/reject decision for one comparison, isolated so its truth table can
 # be checked without building two binaries. The SARIF exception relaxes the
@@ -71,6 +125,31 @@ if ($SelfTest) {
         }
     }
     Write-Output "Comparison decision self-check passed ($($rows.Count) rows): the SARIF exception relaxes stdout only, never the exit code or stderr."
+
+    # Rows for the registry fixable flip. Each row is a pair of driver-rule
+    # entries; only the first may be accepted, and every other row shows that a
+    # neighbouring field still fails the gate.
+    $flipRows = @(
+        @{ Name = 'a fixable flip with its own help sentence'; Before = (New-DriverRule -Fixable $false); After = (New-DriverRule -Fixable $true); Accept = $true },
+        @{ Name = 'unchanged rule'; Before = (New-DriverRule -Fixable $false); After = (New-DriverRule -Fixable $false); Accept = $false },
+        @{ Name = 'fixable removed'; Before = (New-DriverRule -Fixable $true); After = (New-DriverRule -Fixable $false); Accept = $false },
+        @{ Name = 'flip with a stale help sentence'; Before = (New-DriverRule -Fixable $false); After = (New-DriverRule -Fixable $false); Accept = $false },
+        @{ Name = 'flip with a changed level'; Before = (New-DriverRule -Fixable $false); After = (New-DriverRule -Fixable $true -Level 'error'); Accept = $false },
+        @{ Name = 'flip with a changed name'; Before = (New-DriverRule -Fixable $false); After = (New-DriverRule -Fixable $true -Name 'Renamed'); Accept = $false },
+        @{ Name = 'flip with a changed description'; Before = (New-DriverRule -Fixable $false); After = (New-DriverRule -Fixable $true -ShortDescription 'Another message'); Accept = $false },
+        @{ Name = 'flip with a changed tag'; Before = (New-DriverRule -Fixable $false); After = (New-DriverRule -Fixable $true -Tags @('style', 'extra')); Accept = $false }
+    )
+    # The stale-sentence row: the flag moves but the renderer's help text did not.
+    $staleAfter = New-DriverRule -Fixable $true
+    $staleAfter.help.text = (New-DriverRule -Fixable $false).help.text
+    $flipRows[3].After = $staleAfter
+    foreach ($row in $flipRows) {
+        $actual = Test-RegistryFixableFlip -Before $row.Before -After $row.After
+        if ($actual -ne $row.Accept) {
+            throw "Registry flip self-check failed for '$($row.Name)': expected accepted=$($row.Accept), got $actual"
+        }
+    }
+    Write-Output "Registry flip self-check passed ($($flipRows.Count) rows): only a false -> true fixable flip with its own help sentence is accepted."
     exit 0
 }
 if ($Profile -notin @('release', 'dev')) { throw "Unsupported profile '$Profile'; use release or dev" }
@@ -271,11 +350,13 @@ try {
                 return $false
             }
 
-            # Every baseline rule has to survive unchanged; the only permitted
-            # difference is an additional rule object.
+            # Every baseline rule has to survive unchanged, apart from a
+            # registry `fixable` flip, and an addition or a flip has to explain the
+            # difference.
+            $script:driverRuleFlagChanges = 0
             $afterById = @{}
             foreach ($rule in $afterRules) {
-                $afterById["$($rule.id)"] = ($rule | ConvertTo-Json -Depth 100 -Compress)
+                $afterById["$($rule.id)"] = $rule
             }
             foreach ($rule in $beforeRules) {
                 $id = "$($rule.id)"
@@ -283,13 +364,17 @@ try {
                     $script:driverRuleFailure = "baseline driver rule $id disappeared"
                     return $false
                 }
-                if ($afterById[$id] -ne ($rule | ConvertTo-Json -Depth 100 -Compress)) {
-                    $script:driverRuleFailure = "driver rule $id changed"
-                    return $false
+                $afterRule = $afterById[$id]
+                if (($afterRule | ConvertTo-Json -Depth 100 -Compress) -ne ($rule | ConvertTo-Json -Depth 100 -Compress)) {
+                    if (-not (Test-RegistryFixableFlip -Before $rule -After $afterRule)) {
+                        $script:driverRuleFailure = "driver rule $id changed beyond a registry fixable flag"
+                        return $false
+                    }
+                    $script:driverRuleFlagChanges++
                 }
             }
-            if ($afterRules.Count -le $beforeRules.Count) {
-                $script:driverRuleFailure = 'no driver rule was added, so the difference is unexplained'
+            if ($afterRules.Count -le $beforeRules.Count -and $script:driverRuleFlagChanges -eq 0) {
+                $script:driverRuleFailure = 'no driver rule was added or flipped to fixable, so the difference is unexplained'
                 return $false
             }
         }
@@ -310,15 +395,18 @@ try {
         $sameOut = (Get-HexDigest $before.Stdout) -eq (Get-HexDigest $after.Stdout)
         $sameErr = (Get-HexDigest $before.Stderr) -eq (Get-HexDigest $after.Stderr)
         # A SARIF case may differ from the baseline in exactly one documented way:
-        # `tool.driver.rules` gains the rule this slice registered. The structural
-        # check below proves that is the whole difference, so it can stand in for
-        # byte equality without weakening any other comparison.
+        # `tool.driver.rules` gains the rule this slice registered, or changes
+        # registry-derived metadata for a rule this slice made fixable. The
+        # structural check below proves that is the whole difference, so it can
+        # stand in for byte equality without weakening any other comparison.
         $sarifOnly = $false
+        $flagChanges = 0
         if (-not $sameOut -and $Name -like '*sarif*') {
             $sarifOnly = Test-SarifAddsOnlyDriverRules $before.Stdout $after.Stdout
+            if ($sarifOnly) { $flagChanges = $script:driverRuleFlagChanges }
             if (-not $sarifOnly) {
                 $reason = $script:driverRuleFailure
-                $failures.Add("MISMATCH $Name [$($Arguments -join ' ')]: SARIF differs beyond an added driver rule ($reason)")
+                $failures.Add("MISMATCH $Name [$($Arguments -join ' ')]: SARIF differs beyond the registry-derived driver rule list ($reason)")
             }
         }
         $comparisons.Add([pscustomobject]@{
@@ -329,6 +417,7 @@ try {
                 stdoutSame       = $sameOut
                 stderrSame       = $sameErr
                 sarifDriverRuleAdded = $sarifOnly
+                sarifFixableFlagChanges = $flagChanges
                 stdoutSha256     = (Get-HexDigest $after.Stdout)
                 stdoutBytes      = $after.Stdout.Length
             })
@@ -409,6 +498,7 @@ try {
         comparisons      = $comparisons.Count
         formatsExercised = $formatsSeen
         sarifDriverRuleAdditionCount = @($comparisons | Where-Object { $_.sarifDriverRuleAdded }).Count
+        sarifFixableFlagChangeCount = @($comparisons | Where-Object { $_.sarifFixableFlagChanges -gt 0 }).Count
         mismatchCount    = $failures.Count
         results          = $comparisons
     } | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $ReportDir 'report.json') -Encoding utf8
@@ -418,12 +508,13 @@ try {
         throw "Pattern parity failed: $($failures.Count) of $($comparisons.Count) comparisons differ between $baseSha and $headSha"
     }
     # State exactly what was proven: byte equality everywhere except the SARIF
-    # cases whose only difference was an added registry-derived driver rule.
+    # cases whose only difference was registry-derived driver rule metadata.
     $added = @($comparisons | Where-Object { $_.sarifDriverRuleAdded }).Count
+    $flags = @($comparisons | Where-Object { $_.sarifFixableFlagChanges -gt 0 }).Count
     $byteExact = $comparisons.Count - $added
     $summary = "Pattern parity: BYTE-IDENTICAL across $byteExact comparisons ($($fixtures.Count) fixtures x text/JSON/SARIF + corpus and stdin runs) between $baseSha and $headSha."
     if ($added -gt 0) {
-        $summary += " A further $added SARIF comparison(s) differ only by registry-derived driver rule entries, with every other SARIF field and every existing driver rule unchanged; see sarifDriverRuleAdded in the report."
+        $summary += " A further $added SARIF comparison(s) differ only by registry-derived driver rule entries — an added rule or a rule flipped to fixable — with every other SARIF field and every other driver rule field unchanged; see sarifDriverRuleAdded and sarifFixableFlagChanges in the report."
     }
     Write-Output $summary
 } finally {
