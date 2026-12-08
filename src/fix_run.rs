@@ -50,14 +50,34 @@ pub fn run(
         report,
         &mut candidates,
     );
-    if !report.execution_errors.is_empty() {
-        return;
-    }
-    if mode.preview {
-        preview(&mut candidates, report);
+    // A run that stops before its write or preview stage still reports the scope
+    // it covered, so every path through this function prints exactly one line.
+    let changed = if !report.execution_errors.is_empty() {
+        0
+    } else if mode.preview {
+        preview(&mut candidates, report)
     } else {
         write_using(&mut candidates, report, |_, pending| pending.commit());
-    }
+        report.summary.files_changed
+    };
+    // The run's own scope, on stderr in every output format: a machine envelope
+    // stays the only document on stdout and a preview keeps stdout the diff. The
+    // counts are the candidates analysed and the files whose bytes were (or would
+    // be) committed, so a refused file — already an execution error of its own —
+    // is never counted as a change. A preview writes nothing, which is why its
+    // count is the plan's and `summary.files_changed` stays the documented 0.
+    let verb = if mode.preview {
+        "would change"
+    } else {
+        "changed"
+    };
+    eprintln!(
+        "checked {} file(s), {verb} {changed}",
+        report.summary.files_checked
+    );
+    // This is the run's one scope line. Text mode still reports a suppressed
+    // count, but only as that count, never as a second `checked … changed …`.
+    report.scope_reported = true;
 }
 
 /// Collect one validated plan per readable file. A failure before the write
@@ -114,9 +134,12 @@ fn analyse(
 }
 
 /// Render every planned change and swap the diagnostics to candidate positions,
-/// exactly as a successful save would, without touching the filesystem.
-fn preview(candidates: &mut [Candidate], report: &mut Report) {
+/// exactly as a successful save would, without touching the filesystem. Returns
+/// the number of files a write run would commit: a preview leaves
+/// `summary.files_changed` at 0, so its scope line needs this count.
+fn preview(candidates: &mut [Candidate], report: &mut Report) -> usize {
     let mut rendered = String::new();
+    let mut would_change = 0;
     for candidate in candidates.iter_mut() {
         let snapshot = candidate
             .snapshot
@@ -125,6 +148,7 @@ fn preview(candidates: &mut [Candidate], report: &mut Report) {
         if snapshot.bytes == candidate.plan.output.as_bytes() {
             continue;
         }
+        would_change += 1;
         let before = std::str::from_utf8(&snapshot.bytes).expect("source was validated as UTF-8");
         rendered.push_str(&diff::render(
             &candidate.label,
@@ -138,6 +162,7 @@ fn preview(candidates: &mut [Candidate], report: &mut Report) {
         );
     }
     report.diff = Some(rendered);
+    would_change
 }
 fn write_using(
     candidates: &mut [Candidate],

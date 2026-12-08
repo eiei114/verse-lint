@@ -1,5 +1,9 @@
 use serde_json::Value;
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
 fn run(root: &Path, args: &[&str]) -> (i32, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_verse-lint"))
         .current_dir(root)
@@ -9,6 +13,154 @@ fn run(root: &Path, args: &[&str]) -> (i32, Value) {
         .unwrap();
     let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
     (out.status.code().unwrap(), v)
+}
+
+/// One run's raw streams. `run` keeps only the JSON envelope, and the scope line
+/// a fix run prints is stderr.
+fn raw(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_verse-lint"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8(out.stderr.clone()).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+/// Every `checked …` scope line on stderr. Exactly one is the contract: a second
+/// would mean the report and the fix run each printed their own count.
+fn scope_lines(out: &Output) -> Vec<String> {
+    stderr(out)
+        .lines()
+        .filter(|line| line.starts_with("checked "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The scope line counts the candidates the run analysed and the files whose
+/// bytes it committed. A clean file is checked without being changed, and a
+/// finding the safe-fix pipeline refuses — V1003 has no safe edit — stays a
+/// diagnostic instead of becoming a change. Windows-only, because committing
+/// bytes needs the Windows replacement adapter.
+#[cfg(windows)]
+#[test]
+fn the_summary_counts_checked_files_and_committed_bytes_only() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("changed.verse"), b"A := 1  ").unwrap();
+    fs::write(dir.path().join("clean.verse"), b"B := 2\n").unwrap();
+    fs::write(dir.path().join("refused.verse"), b"\tC := 3\n").unwrap();
+
+    let out = raw(dir.path(), &[".", "--fix", "--output-format=json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(report["summary"]["filesChecked"], 3, "{report}");
+    assert_eq!(report["summary"]["filesChanged"], 1, "{report}");
+    assert_eq!(
+        scope_lines(&out),
+        ["checked 3 file(s), changed 1"],
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("changed.verse")).unwrap(),
+        b"A := 1\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("clean.verse")).unwrap(),
+        b"B := 2\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("refused.verse")).unwrap(),
+        b"\tC := 3\n"
+    );
+}
+
+/// A clean tree commits nothing, so the scope line is the whole of stderr and
+/// text stdout stays empty.
+#[test]
+fn a_clean_fix_run_reports_zero_changes_on_stderr_and_nothing_on_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.verse"), b"A := 1\n").unwrap();
+    let out = raw(dir.path(), &[".", "--fix"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(
+        scope_lines(&out),
+        ["checked 1 file(s), changed 0"],
+        "{out:?}"
+    );
+    assert_eq!(fs::read(dir.path().join("a.verse")).unwrap(), b"A := 1\n");
+}
+
+/// The scope line is stderr in a machine format too, so stdout stays exactly one
+/// JSON document and a consumer parsing it never reads the summary.
+#[test]
+fn the_summary_never_reaches_the_json_envelope_on_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.verse"), b"A := 1\n").unwrap();
+    let out = raw(dir.path(), &[".", "--fix", "--output-format=json"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // A summary line after the document would fail this parse.
+    let report: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(report["summary"]["filesChecked"], 1, "{report}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("checked "),
+        "{out:?}"
+    );
+    assert_eq!(
+        scope_lines(&out),
+        ["checked 1 file(s), changed 0"],
+        "{out:?}"
+    );
+}
+
+/// Zero eligible sources keeps its documented exit 2 and still states the empty
+/// scope, so a log separates "nothing to fix" from a run that never started.
+#[test]
+fn a_run_with_no_eligible_source_reports_an_empty_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = raw(dir.path(), &[".", "--fix"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(
+        stderr(&out).contains("no eligible .verse files found"),
+        "{out:?}"
+    );
+    assert_eq!(
+        scope_lines(&out),
+        ["checked 0 file(s), changed 0"],
+        "{out:?}"
+    );
+}
+
+/// A suppression directive leaves one scope line, not two: the suppressed count
+/// is its own line, so nothing on stderr states a second, possibly different
+/// scope for the same run. Windows-only, because committing bytes needs the
+/// Windows replacement adapter.
+#[cfg(windows)]
+#[test]
+fn a_suppressed_finding_keeps_one_scope_line_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.verse"),
+        b"# verse-lint: disable-next-line V1001 -- test\nA := 1   \nB := 2   \n",
+    )
+    .unwrap();
+
+    let out = raw(dir.path(), &[".", "--fix"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        stderr(&out).lines().collect::<Vec<_>>(),
+        ["checked 1 file(s), changed 1", "suppressed 1 diagnostic(s)"],
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("a.verse")).unwrap(),
+        b"# verse-lint: disable-next-line V1001 -- test\nA := 1   \nB := 2\n"
+    );
 }
 #[test]
 fn fixes_only_two_safe_rules_and_preserves_bom_crlf_protected_bytes_and_mtime() {

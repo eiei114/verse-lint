@@ -388,6 +388,21 @@ timestamps or index hashes. A CRLF source prints without its CR and a leading BO
 is not printed; both stay in the bytes a real `--fix` writes, and every other
 control character except TAB is escaped as `\u{XXXX}`.
 
+stderr closes the run with its scope:
+
+```text
+checked 3 file(s), would change 1
+```
+
+The first count is the number of sources the run analysed, the second the number
+of files a write run would commit. A preview writes nothing, so that second
+number is the plan's and `summary.filesChanged` stays `0`. A file whose finding
+has no safe edit is analysed, reported as a diagnostic and never counted as a
+change; the same line reports `checked 0 file(s), would change 0` for a run with
+no eligible source, which keeps its documented exit 2. A nonzero suppressed count
+follows on its own line, `suppressed 1 diagnostic(s)`, so the scope is never
+stated twice.
+
 Six combinations are rejected with exit 2 before any source is analysed, and
 none of them changes a file:
 
@@ -435,8 +450,23 @@ describe no behaviour this section does not define.
   `errors`/`warnings` count active diagnostics only, never suppressed ones.
   `filesChanged` counts successful writes only; `suppressed` counts otherwise
   emitted active-rule diagnostics removed by directives, whether or not
-  `--show-suppressed` listed them. Text mode reports nonzero changed/suppressed
-  counts on stderr. `complete=false` if any execution error occurred.
+  `--show-suppressed` listed them. `complete=false` if any execution error
+  occurred.
+- A `--fix` run states its own scope on stderr in **every** output format, so a
+  JSON, SARIF or GitHub stdout stays one document and a `--fix --diff` stdout
+  stays the unified diff:
+
+  ```text
+  checked 8 file(s), changed 3
+  ```
+
+  The first count is the analyzed candidates, the second the files whose bytes
+  the run committed — or, with `--fix --diff`, would commit, where the line reads
+  `checked 8 file(s), would change 3`. A refused file is an execution error of
+  its own and is never a change, and a run with no eligible source keeps its
+  documented exit 2 and prints `checked 0 file(s), changed 0`. That scope line is
+  the only one: text mode still reports a nonzero suppressed count, but as its
+  own line, `suppressed 3 diagnostic(s)`, so no run states two scopes.
 - Partial inspection retains diagnostics from successfully analyzed files but
   exits 2. Otherwise errors (or warnings with deny-warnings) exit 1; clean is 0.
   Failure to write stdout also exits 2.

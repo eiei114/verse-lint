@@ -67,6 +67,11 @@ pub struct Report {
     /// one format.
     #[serde(skip)]
     pub diff: Option<String>,
+    /// Whether the fix run already printed its own `checked … changed …` scope
+    /// line on stderr. Text mode then reports only the count that line does not
+    /// carry, so stderr never states two conflicting scopes for one run.
+    #[serde(skip)]
+    pub scope_reported: bool,
 }
 
 impl Default for Report {
@@ -86,6 +91,7 @@ impl Default for Report {
             budget_used: 0,
             show_suppressed: false,
             diff: None,
+            scope_reported: false,
         }
     }
 }
@@ -231,17 +237,29 @@ impl Report {
                 .map_err(|e| e.to_string())?;
             }
         }
-        if matches!(format, OutputFormat::Text)
-            && (self.summary.files_changed > 0 || self.summary.suppressed > 0)
-        {
-            writeln!(
-                std::io::stderr().lock(),
-                "checked {} file(s), changed {}, suppressed {} diagnostic(s)",
-                self.summary.files_checked,
-                self.summary.files_changed,
-                self.summary.suppressed
-            )
-            .map_err(|e| e.to_string())?;
+        // A `--fix` run prints its own scope line — `checked N file(s), changed M`
+        // or `would change M` — on stderr in every format (see `fix_run::run`),
+        // so text mode must not print a second scope line that could disagree
+        // with it: a preview reports "changed 0" there because nothing was
+        // written. What remains is the count that line does not carry.
+        if matches!(format, OutputFormat::Text) && self.summary.suppressed > 0 {
+            if self.scope_reported {
+                writeln!(
+                    std::io::stderr().lock(),
+                    "suppressed {} diagnostic(s)",
+                    self.summary.suppressed
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                writeln!(
+                    std::io::stderr().lock(),
+                    "checked {} file(s), changed {}, suppressed {} diagnostic(s)",
+                    self.summary.files_checked,
+                    self.summary.files_changed,
+                    self.summary.suppressed
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }

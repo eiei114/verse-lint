@@ -27,6 +27,17 @@ fn stderr(out: &Output) -> String {
     String::from_utf8(out.stderr.clone()).unwrap_or_else(|e| panic!("{e}: {out:?}"))
 }
 
+/// Every `checked …` scope line on stderr. A preview prints exactly one, and it
+/// is the only thing that states the plan's size: `summary.filesChanged` stays 0
+/// because a preview writes nothing.
+fn scope_lines(out: &Output) -> Vec<String> {
+    stderr(out)
+        .lines()
+        .filter(|line| line.starts_with("checked "))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The JSON envelope of one run, so a preview's text output can be checked
 /// against the machine report the write path produces.
 fn json_run(root: &Path, args: &[&str]) -> (i32, Value) {
@@ -54,7 +65,12 @@ fn preview_changes_no_bytes_and_renders_both_fix_kinds() {
         stdout(&out),
         "--- a/a.verse\n+++ b/a.verse\n@@ -1,2 +1,2 @@\n-A := 1  \n+A := 1\n-B := 2  \n\\ No newline at end of file\n+B := 2\n"
     );
-    assert!(stderr(&out).is_empty(), "{out:?}");
+    // The preview owns stdout, so its scope line is the whole of stderr.
+    assert_eq!(
+        stderr(&out),
+        "checked 1 file(s), would change 1\n",
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -142,7 +158,84 @@ fn a_clean_tree_prints_no_diff_and_still_exits_zero() {
     let out = run(dir.path(), &["a.verse", "--fix", "--diff"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
-    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        stderr(&out),
+        "checked 1 file(s), would change 0\n",
+        "{out:?}"
+    );
+}
+
+/// A preview states one scope: `would change`, never a second line whose
+/// `changed 0` means the write path. The suppressed count keeps its own line.
+#[test]
+fn a_preview_with_a_suppressed_finding_states_one_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.verse"),
+        b"# verse-lint: disable-next-line V1001 -- test\nA := 1   \nB := 2   \n",
+    )
+    .unwrap();
+
+    let out = run(dir.path(), &[".", "--fix", "--diff"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        stderr(&out).lines().collect::<Vec<_>>(),
+        [
+            "checked 1 file(s), would change 1",
+            "suppressed 1 diagnostic(s)"
+        ],
+        "{out:?}"
+    );
+    assert!(
+        !stderr(&out).contains("changed 0"),
+        "a preview writes nothing, so no scope line claims a change: {out:?}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("a.verse")).unwrap(),
+        b"# verse-lint: disable-next-line V1001 -- test\nA := 1   \nB := 2   \n"
+    );
+}
+
+/// The preview's counts are the ones a write run would report: every analysed
+/// candidate is checked, and only a file whose bytes the plan rewrites is a
+/// change. A finding the safe-fix pipeline refuses — V1003 has no safe edit —
+/// stays a diagnostic on stderr instead of becoming a change, and stdout keeps
+/// the diff of the one planned file.
+#[test]
+fn the_preview_counts_checked_files_and_planned_changes_only() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("changed.verse"), b"A := 1  ").unwrap();
+    fs::write(dir.path().join("clean.verse"), b"B := 2\n").unwrap();
+    fs::write(dir.path().join("refused.verse"), b"\tC := 3\n").unwrap();
+
+    let out = run(dir.path(), &[".", "--fix", "--diff"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        scope_lines(&out),
+        ["checked 3 file(s), would change 1"],
+        "{out:?}"
+    );
+    assert_eq!(
+        stdout(&out),
+        "--- a/changed.verse\n+++ b/changed.verse\n@@ -1,1 +1,1 @@\n-A := 1  \n\\ No newline at end of file\n+A := 1\n",
+        "{out:?}"
+    );
+    assert!(
+        stderr(&out).contains("refused.verse:1:1: error V1003"),
+        "the refused finding is a diagnostic, not a change: {out:?}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("changed.verse")).unwrap(),
+        b"A := 1  "
+    );
+    assert_eq!(
+        fs::read(dir.path().join("clean.verse")).unwrap(),
+        b"B := 2\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("refused.verse")).unwrap(),
+        b"\tC := 3\n"
+    );
 }
 
 #[test]
@@ -227,6 +320,12 @@ fn a_read_only_target_previews_the_change_a_real_fix_refuses() {
     let diff = stdout(&out);
     assert!(diff.contains("--- a/a.verse"), "{diff}");
     assert!(diff.contains("--- a/locked.verse"), "{diff}");
+    // The preview plans both edits, including the one a write run refuses.
+    assert_eq!(
+        scope_lines(&out),
+        ["checked 2 file(s), would change 2"],
+        "{out:?}"
+    );
     assert_eq!(fs::read(&locked).unwrap(), b"Z := 2  ");
     assert_eq!(fs::read(dir.path().join("a.verse")).unwrap(), b"A := 1  ");
 
@@ -238,6 +337,13 @@ fn a_read_only_target_previews_the_change_a_real_fix_refuses() {
     let restored = fs::set_permissions(&locked, permissions);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     restored.unwrap();
+    // A refused file is an execution error of its own, never a change: the batch
+    // committed nothing, so the count stays 0 while both files stay checked.
+    assert_eq!(
+        scope_lines(&out),
+        ["checked 2 file(s), changed 0"],
+        "{out:?}"
+    );
     assert_eq!(fs::read(&locked).unwrap(), b"Z := 2  ");
     assert_eq!(fs::read(dir.path().join("a.verse")).unwrap(), b"A := 1  ");
 }
@@ -294,6 +400,13 @@ fn incomplete_inspection_still_exits_two_and_prints_no_diff() {
         "a failed plan must not print a partial diff: {out:?}"
     );
     assert!(stderr(&out).contains("z.verse"), "{out:?}");
+    // A run that stops before its preview stage still reports the scope it
+    // covered: one analysed candidate and no plan to render.
+    assert_eq!(
+        scope_lines(&out),
+        ["checked 1 file(s), would change 0"],
+        "{out:?}"
+    );
     assert_eq!(fs::read(dir.path().join("a.verse")).unwrap(), b"A := 1  ");
 }
 

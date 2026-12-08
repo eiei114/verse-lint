@@ -79,6 +79,13 @@ alpha.
 - Guarded Windows safe fixes for V1001 and V1002 only, with staged writes,
   backup-backed replacement and revalidation of identity, attributes and bytes.
   Fixes refuse rather than guess tab widths, rename symbols or reflow comments.
+- A fix run reports its own scope on stderr, in every output format:
+  `checked N file(s), changed M` after a `--fix` write pass and
+  `checked N file(s), would change M` after a `--fix --diff` preview, so a CI log
+  says whether anything was rewritten without diffing the working tree. stdout
+  keeps its one format — a JSON, SARIF or GitHub document, or the preview's
+  unified diff — and the counts are the analyzed candidates and the files whose
+  bytes were committed, or would be, never a refused file.
 - Independent pinned Verse syntax snapshot from `verse-fmt`, with recorded
   revision and hashes, plus a local grammar delta for constructs found in
   practical projects. No formatter crate, binary or path dependency at runtime.
