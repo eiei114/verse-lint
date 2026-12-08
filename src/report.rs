@@ -231,9 +231,10 @@ impl Report {
                 .map_err(|e| e.to_string())?;
             }
         }
-        if matches!(format, OutputFormat::Text)
-            && (self.summary.files_changed > 0 || self.summary.suppressed > 0)
-        {
+        // A `--fix` run prints its own scope line — `checked N file(s), changed M`
+        // or `would change M` — on stderr in every format (see `fix_run::run`), so
+        // this text-mode line reports only the count that one does not carry.
+        if matches!(format, OutputFormat::Text) && self.summary.suppressed > 0 {
             writeln!(
                 std::io::stderr().lock(),
                 "checked {} file(s), changed {}, suppressed {} diagnostic(s)",
