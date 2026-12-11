@@ -60,6 +60,17 @@ straight to stdout and needs no code-scanning setup at all.
 
 Reference: https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/sarif-v2.1.0-os.html
 
+## Upload decision
+
+The linter only writes SARIF to stdout (redirect it to a file if you need
+one); it never uploads. The tool has no GitHub token handling and no
+`security-events` permission scope, and the SARIF command is offline-first
+with no network access. Uploading is the consumer's responsibility: wire up
+`github/codeql-action/upload-sarif` or an equivalent step in your own
+workflow, under your own permissions. [ADR 0001](adr/0001-sarif-upload-policy.md)
+records the full rationale; the policy below is enforced by
+`tests/sarif-upload-guard.rs`.
+
 ## Upload policy: none
 
 By [ADR 0001](adr/0001-sarif-upload-policy.md) this project **does not upload**
