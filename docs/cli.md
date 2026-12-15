@@ -432,7 +432,7 @@ JSON stdout conforms to [diagnostics.schema.json](diagnostics.schema.json).
 `schemaVersion` is 1. Every run contains `tool`, `diagnostics`, `executionErrors`
 and `summary`, including recoverable argument/config failures when a valid JSON
 output request can be identified. Invalid output format itself uses stderr only.
-Help/version bypass config. JSON never contains ANSI color or progress logs.
+`--help` and `--version` bypass config. JSON never contains ANSI color or progress logs.
 
 Copy-pasteable recipes that consume these formats — a VS Code problem matcher,
 a save-time stdin run, pre-commit hooks for `sh` and PowerShell, a GitHub Actions

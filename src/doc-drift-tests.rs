@@ -1,4 +1,5 @@
-//! Documentation must advertise the numbers and tables the code actually uses.
+//! Documentation must advertise the numbers, tables and flag names the code
+//! actually uses.
 //!
 //! Each test pairs one document with its source of truth and fails naming the
 //! document, the claim and both values, so a drifted number points at its fix.
@@ -24,6 +25,17 @@ const SNAPSHOT_DOC: &str = "docs/syntax-snapshot.md";
 const HASH_MANIFEST: &str = "vendor/tree-sitter-verse/hashes.json";
 /// `docs/syntax-snapshot.md` defers the grammar revision to this vendor record.
 const UPSTREAM_DOC: &str = "vendor/tree-sitter-verse/upstream.md";
+
+/// Tokens that begin with `--` in the checked documents but are not flags of
+/// this binary: other tools' flags quoted in prose, and value tokens that only
+/// look like flags. Keep this list short and comment every entry; the guard
+/// fails on an entry that no longer occurs in a checked document, so a stale
+/// exemption cannot linger.
+pub const NON_FLAG_TOKEN_ALLOWLIST: [&str; 1] = [
+    // The unified-diff old-file marker `--- a/<path>` quoted in the fix-preview
+    // prose of docs/cli.md; a diff header, not a flag.
+    "---",
+];
 
 /// The revision the snapshot was imported from. This is the one provenance
 /// value with no second copy in the repository — no file is compared against it
@@ -338,6 +350,114 @@ fn rule_table_default_severity_and_fixability_match_the_registry() {
     }
 }
 
+/// Every `` `--flag` `` named in `docs/cli.md` or `docs/rules.md` is a long
+/// flag the parser declares, and every parser long flag is named in at least
+/// one of the two documents.
+///
+/// Mechanism: the parser list is read from the live clap command via
+/// `clap::CommandFactory` on `cli::Cli` — the same `Command` the binary parses
+/// with — including the auto-generated `--help` and `--version`. A renamed,
+/// added or removed `#[arg(long)]` field is therefore picked up without
+/// editing this test.
+#[test]
+fn documented_cli_flags_match_the_parser() {
+    use clap::CommandFactory;
+
+    let mut occurrences = Vec::new();
+    for name in [CLI_DOC, RULES_DOC] {
+        for (line, token) in flag_tokens(&read_doc(name)) {
+            occurrences.push((name.to_string(), line, token));
+        }
+    }
+    // `build()` materializes the auto-generated `--help`/`--version` arguments,
+    // which an unbuilt `Command` does not yet list.
+    let mut command = crate::cli::Cli::command();
+    command.build();
+    let parser_flags: BTreeSet<String> = command
+        .get_arguments()
+        .filter_map(|arg| arg.get_long().map(str::to_string))
+        .collect();
+    assert_flags_match_parser(&occurrences, &parser_flags, &NON_FLAG_TOKEN_ALLOWLIST);
+}
+
+/// Tokens beginning with `--` inside inline code spans, with their 1-based
+/// line numbers. Fenced code blocks are skipped: they are runnable examples,
+/// not the operator-facing flag contract, and may quote other tools' flags.
+fn flag_tokens(document: &str) -> Vec<(usize, String)> {
+    let mut tokens = Vec::new();
+    let mut fenced = false;
+    for (index, line) in document.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        // Odd-indexed segments of a backtick split are the inline code spans.
+        for span in line.split('`').skip(1).step_by(2) {
+            for word in span.split_whitespace() {
+                if word.starts_with("--") {
+                    tokens.push((index + 1, word.to_string()));
+                }
+            }
+        }
+    }
+    tokens
+}
+
+/// Compares `(document, line, token)` occurrences against the parser's long
+/// flag names (without dashes). A documented flag the parser lacks fails with
+/// the document, the line and the flag; a parser flag no document names fails
+/// with the flag; an allowlist entry that no longer occurs fails as stale.
+fn assert_flags_match_parser(
+    occurrences: &[(String, usize, String)],
+    parser_flags: &BTreeSet<String>,
+    allowlist: &[&str],
+) {
+    let mut unknown = Vec::new();
+    let mut documented: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_allowlisted: BTreeSet<&str> = BTreeSet::new();
+    for (document, line, token) in occurrences {
+        // Strip the `--` prefix exactly once: a well-formed long flag is
+        // `--<name>`, so a token with further leading dashes (`----fix`) keeps
+        // them and cannot be reduced to a real flag name that happens to follow.
+        let name = token.strip_prefix("--").unwrap_or(token);
+        if allowlist.contains(&token.as_str()) {
+            assert!(
+                !parser_flags.contains(name),
+                "{token:?} is allowlisted as a non-flag but the parser declares --{name}"
+            );
+            seen_allowlisted.insert(token);
+            continue;
+        }
+        documented.insert(name);
+        if !parser_flags.contains(name) {
+            unknown.push(format!("{document}:{line}: `{token}` is not a parser flag"));
+        }
+    }
+    assert!(
+        unknown.is_empty(),
+        "documented but absent from the parser: {unknown:?}"
+    );
+    let undocumented: Vec<_> = parser_flags
+        .iter()
+        .filter(|flag| !documented.contains(flag.as_str()))
+        .collect();
+    assert!(
+        undocumented.is_empty(),
+        "parser flags documented nowhere in {CLI_DOC} or {RULES_DOC}: {undocumented:?}"
+    );
+    let stale: Vec<_> = allowlist
+        .iter()
+        .filter(|token| !seen_allowlisted.contains(*token))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale non-flag allowlist entries no longer present in the documents: {stale:?}"
+    );
+}
+
 /// The rows of a two-column `| key | value |` table that starts at `heading`.
 fn table_rows(document: &str, heading: &str) -> Vec<(String, String)> {
     let mut lines = document.lines().skip_while(|line| line.trim() != heading);
@@ -602,6 +722,85 @@ mod unit {
             "Limits:\n\n- 8 MiB per source file\n- 9 MiB per source file\n",
             CLI_DOC,
             "Limits:",
+        );
+    }
+
+    #[test]
+    fn flag_tokens_reads_inline_code_spans_and_skips_fenced_examples() {
+        let document = "Use `--fix --diff` and `--select \"\"`.\n\
+                        A bare --fix outside code is not collected.\n\
+                        ```text\n\
+                        other-tool `--foreign`\n\
+                        ```\n\
+                        one `--- a/<path>` marker\n";
+        assert_eq!(
+            flag_tokens(document),
+            vec![
+                (1, "--fix".to_string()),
+                (1, "--diff".to_string()),
+                (1, "--select".to_string()),
+                (6, "---".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "docs/cli.md:7: `--renamed` is not a parser flag")]
+    fn a_documented_flag_the_parser_lost_fails_with_document_line_and_flag() {
+        assert_flags_match_parser(
+            &[("docs/cli.md".to_string(), 7, "--renamed".to_string())],
+            &BTreeSet::from(["fix".to_string()]),
+            &[],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "docs/cli.md:3: `----fix` is not a parser flag")]
+    fn a_token_with_extra_leading_dashes_does_not_reduce_to_a_parser_flag() {
+        assert_flags_match_parser(
+            &[("docs/cli.md".to_string(), 3, "----fix".to_string())],
+            &BTreeSet::from(["fix".to_string()]),
+            &[],
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "parser flags documented nowhere in docs/cli.md or docs/rules.md: [\"select\"]"
+    )]
+    fn a_parser_flag_no_document_names_fails_with_the_flag() {
+        assert_flags_match_parser(&[], &BTreeSet::from(["select".to_string()]), &[]);
+    }
+
+    #[test]
+    fn an_allowlisted_non_flag_token_is_exempt() {
+        assert_flags_match_parser(
+            &[
+                ("docs/cli.md".to_string(), 1, "--fix".to_string()),
+                ("docs/cli.md".to_string(), 2, "---".to_string()),
+            ],
+            &BTreeSet::from(["fix".to_string()]),
+            &["---"],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "stale non-flag allowlist entries")]
+    fn a_stale_allowlist_entry_fails() {
+        assert_flags_match_parser(
+            &[("docs/cli.md".to_string(), 1, "--fix".to_string())],
+            &BTreeSet::from(["fix".to_string()]),
+            &["---"],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is allowlisted as a non-flag but the parser declares")]
+    fn an_allowlist_entry_cannot_exempt_a_real_parser_flag() {
+        assert_flags_match_parser(
+            &[("docs/cli.md".to_string(), 1, "--fix".to_string())],
+            &BTreeSet::from(["fix".to_string()]),
+            &["--fix"],
         );
     }
 }
