@@ -419,8 +419,11 @@ fn assert_flags_match_parser(
     let mut documented: BTreeSet<&str> = BTreeSet::new();
     let mut seen_allowlisted: BTreeSet<&str> = BTreeSet::new();
     for (document, line, token) in occurrences {
+        // Strip the `--` prefix exactly once: a well-formed long flag is
+        // `--<name>`, so a token with further leading dashes (`----fix`) keeps
+        // them and cannot be reduced to a real flag name that happens to follow.
+        let name = token.strip_prefix("--").unwrap_or(token);
         if allowlist.contains(&token.as_str()) {
-            let name = token.trim_start_matches('-');
             assert!(
                 !parser_flags.contains(name),
                 "{token:?} is allowlisted as a non-flag but the parser declares --{name}"
@@ -428,7 +431,6 @@ fn assert_flags_match_parser(
             seen_allowlisted.insert(token);
             continue;
         }
-        let name = token.trim_start_matches("--");
         documented.insert(name);
         if !parser_flags.contains(name) {
             unknown.push(format!("{document}:{line}: `{token}` is not a parser flag"));
@@ -747,6 +749,16 @@ mod unit {
     fn a_documented_flag_the_parser_lost_fails_with_document_line_and_flag() {
         assert_flags_match_parser(
             &[("docs/cli.md".to_string(), 7, "--renamed".to_string())],
+            &BTreeSet::from(["fix".to_string()]),
+            &[],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "docs/cli.md:3: `----fix` is not a parser flag")]
+    fn a_token_with_extra_leading_dashes_does_not_reduce_to_a_parser_flag() {
+        assert_flags_match_parser(
+            &[("docs/cli.md".to_string(), 3, "----fix".to_string())],
             &BTreeSet::from(["fix".to_string()]),
             &[],
         );
