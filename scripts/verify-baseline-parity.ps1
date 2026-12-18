@@ -14,9 +14,11 @@
 # Any mismatch fails the script, and `scripts/verify.ps1` runs the script, so a
 # regression cannot reach a green Windows verification path.
 #
-# One narrow exception exists because it is not a regression: SARIF
-# `runs[].tool.driver.rules` is derived from the live registry. A slice that
-# registers a rule gains one driver entry in every SARIF document, and a slice
+# Two narrow exceptions exist because neither is a regression.
+#
+# The first is registry-derived SARIF metadata: `runs[].tool.driver.rules` is
+# derived from the live registry. A slice that registers a rule gains one driver
+# entry in every SARIF document, and a slice
 # that makes a registered rule fixable changes that rule's `properties.fixable`
 # and the closing sentence of its `help.text`. A SARIF case is therefore accepted
 # when one of those two registry-derived changes is the whole difference and
@@ -28,9 +30,29 @@
 # for a fixable rule, and every other field of that entry stays identical. Any
 # other change to an existing rule, a changed result, region, artifact,
 # invocation or count, a different exit code or any stderr difference still
-# fails, and every text and JSON comparison stays byte-exact. The acceptance is
+# fails, and every text and JSON comparison stays byte-exact apart from the
+# documented additive field below. The acceptance is
 # recorded per case in the report as `sarifDriverRuleAdded` and
 # `sarifFixableFlagChanges`.
+#
+# The second exception is the documented additive JSON field `suppressedBy`:
+# every diagnostic gains it, `null` on an active finding and the removing
+# directive's `mode` plus `#` `position` on a suppressed one. It is additive by
+# design — `schemaVersion` stays 1 and no other field's meaning moves — so a
+# JSON case is accepted when the field is the whole difference: the field is
+# absent from every baseline diagnostic, present on every HEAD diagnostic, its
+# removed value is well formed for that diagnostic's own `suppressed` boolean,
+# and the rest of the document is byte-identical once the field is removed. The
+# renderer emits the field as the last member of every diagnostic object, so the
+# member is removed from HEAD's raw JSON text together with the comma in front
+# of it and the remaining text is compared against the baseline text byte for
+# byte — a formatting, escape or case difference anywhere else still fails. A
+# document where no diagnostic gained the field, a suppressed finding without a
+# directive, an active finding with one, an unknown mode, a mode that is not a
+# string or an extra property inside the directive all still fail, and every
+# text and SARIF comparison stays byte-exact. The acceptance is recorded per case
+# in the report as
+# `jsonSuppressedByAddition` and `suppressedByFields`.
 #
 # Local artifact: the JSON report under `target/verification/baseline-parity/`
 # is not committed.
@@ -95,12 +117,236 @@ function Test-RegistryFixableFlip {
 }
 
 # The accept/reject decision for one comparison, isolated so its truth table can
-# be checked without building two binaries. The SARIF exception relaxes the
-# stdout comparison only: the exit code and stderr must match in every case,
-# SARIF included.
+# be checked without building two binaries. Both exceptions relax the stdout
+# comparison only: the exit code and stderr must match in every case.
 function Test-ComparisonAccepted {
-    param([bool]$SameExit, [bool]$SameOut, [bool]$SameErr, [bool]$SarifStdoutAccepted)
-    return ($SameExit -and ($SameOut -or $SarifStdoutAccepted) -and $SameErr)
+    param([bool]$SameExit, [bool]$SameOut, [bool]$SameErr, [bool]$SarifStdoutAccepted, [bool]$JsonStdoutAccepted)
+    return ($SameExit -and ($SameOut -or $SarifStdoutAccepted -or $JsonStdoutAccepted) -and $SameErr)
+}
+
+# One diagnostic object as the JSON renderer emits it, so the suppressedBy rows
+# below describe documents that were never produced by a binary.
+function New-Diagnostic {
+    param(
+        [bool]$Suppressed = $false,
+        [string]$Mode = 'disable-next-line',
+        [object]$Position = [pscustomobject]@{ byteOffset = 9; line = 2; column = 1 }
+    )
+    $diagnostic = [ordered]@{
+        path = 'a.verse'; ruleId = 'V1001'; severity = 'error'; message = 'Trailing whitespace'
+        range = [ordered]@{
+            start = [ordered]@{ byteOffset = 10; line = 3; column = 11 }
+            end = [ordered]@{ byteOffset = 12; line = 3; column = 13 }
+        }
+        fixable = $true; suppressed = $Suppressed
+    }
+    $diagnostic.suppressedBy = if ($Suppressed) { [ordered]@{ mode = $Mode; position = $Position } } else { $null }
+    return $diagnostic | ConvertTo-Json -Depth 100 -Compress
+}
+
+# The end offset (exclusive) of the JSON value that starts at `$Start`: a string,
+# a balanced object or array, or a token such as `null`. The suppression exception
+# only ever sees `null` and the directive object, so an unexpected value shape is
+# still scanned to its real end instead of assumed.
+function Find-JsonValueEnd {
+    param([string]$Text, [int]$Start)
+    if ($Start -ge $Text.Length) { return $Start }
+    $first = $Text[$Start]
+    if ($first -eq [char]'{' -or $first -eq [char]'[') {
+        $depth = 0
+        $cursor = $Start
+        while ($cursor -lt $Text.Length) {
+            $char = $Text[$cursor]
+            if ($char -eq [char]'"') {
+                $cursor++
+                while ($cursor -lt $Text.Length) {
+                    if ($Text[$cursor] -eq [char]'\') { $cursor += 2; continue }
+                    if ($Text[$cursor] -eq [char]'"') { $cursor++; break }
+                    $cursor++
+                }
+                continue
+            }
+            if ($char -eq [char]'{' -or $char -eq [char]'[') {
+                $depth++
+            } elseif ($char -eq [char]'}' -or $char -eq [char]']') {
+                $depth--
+                if ($depth -eq 0) { return $cursor + 1 }
+            }
+            $cursor++
+        }
+        return $cursor
+    }
+    if ($first -eq [char]'"') {
+        $cursor = $Start + 1
+        while ($cursor -lt $Text.Length) {
+            if ($Text[$cursor] -eq [char]'\') { $cursor += 2; continue }
+            if ($Text[$cursor] -eq [char]'"') { return $cursor + 1 }
+            $cursor++
+        }
+        return $cursor
+    }
+    $cursor = $Start
+    while ($cursor -lt $Text.Length -and $Text[$cursor] -notin ',', '}', ']' -and -not [char]::IsWhiteSpace($Text[$cursor])) { $cursor++ }
+    return $cursor
+}
+
+# Removes every `"suppressedBy"` member from a JSON document and returns the text
+# that remains, so the rest of the comparison stays byte-exact. The renderer emits
+# the field last in each diagnostic object, so the comma in front of the member is
+# removed with it and no neighbouring member keeps a stray comma. Sets
+# `$script:suppressedByRemovals` to the number of members removed and returns
+# `$null` when the member is not last, which this exception cannot accept.
+function Remove-SuppressedByMembers {
+    param([string]$Text)
+    $script:suppressedByRemovals = 0
+    $pieces = [Text.StringBuilder]::new()
+    $cursor = 0
+    $index = 0
+    while ($index -lt $Text.Length) {
+        if ($Text[$index] -ne [char]'"') { $index++; continue }
+        $start = $index
+        $index++
+        while ($index -lt $Text.Length) {
+            if ($Text[$index] -eq [char]'\') { $index += 2; continue }
+            if ($Text[$index] -eq [char]'"') { $index++; break }
+            $index++
+        }
+        if (($index - $start) -lt 2) { continue }
+        if ($Text.Substring($start + 1, $index - $start - 2) -cne 'suppressedBy') { continue }
+        $afterName = $index
+        while ($afterName -lt $Text.Length -and [char]::IsWhiteSpace($Text[$afterName])) { $afterName++ }
+        if ($afterName -ge $Text.Length -or $Text[$afterName] -ne [char]':') { continue }
+        $afterName++
+        while ($afterName -lt $Text.Length -and [char]::IsWhiteSpace($Text[$afterName])) { $afterName++ }
+        $valueEnd = Find-JsonValueEnd -Text $Text -Start $afterName
+        $comma = $start - 1
+        while ($comma -ge 0 -and [char]::IsWhiteSpace($Text[$comma])) { $comma-- }
+        if ($comma -lt 0 -or $Text[$comma] -ne [char]',') { return $null }
+        [void]$pieces.Append($Text.Substring($cursor, $comma - $cursor))
+        $cursor = $valueEnd
+        $index = $valueEnd
+        $script:suppressedByRemovals++
+    }
+    [void]$pieces.Append($Text.Substring($cursor))
+    return $pieces.ToString()
+}
+
+# The one additive JSON change this sweep accepts: every diagnostic gains
+# `suppressedBy`, `null` on an active finding and the removing directive's `mode`
+# and `#` `position` on a suppressed one. The field's member is removed from HEAD's
+# text, its value is checked against that diagnostic's own `suppressed` boolean,
+# and the remaining text must then equal the baseline document byte for byte. Field
+# names are compared case-sensitively. Anything else — a field added somewhere
+# else, a changed value, a changed spelling of any other value, a directive on an
+# active finding, no directive on a suppressed one, an unknown or non-string mode,
+# an extra property or a non-integer position — is a mismatch. Returns $true only
+# in the accepted case and leaves the reason in `$script:suppressedByFailure`.
+function Test-SuppressedByAddition {
+    param([byte[]]$BeforeBytes, [byte[]]$AfterBytes)
+    $script:suppressedByFailure = $null
+    $script:suppressedByFields = 0
+    $script:suppressedByRemovals = 0
+    try {
+        $before = [Text.Encoding]::UTF8.GetString($BeforeBytes) | ConvertFrom-Json -Depth 100
+        $after = [Text.Encoding]::UTF8.GetString($AfterBytes) | ConvertFrom-Json -Depth 100
+    } catch {
+        $script:suppressedByFailure = "not parseable JSON: $_"
+        return $false
+    }
+    $beforeDiagnostics = @($before.diagnostics)
+    $afterDiagnostics = @($after.diagnostics)
+    if ($beforeDiagnostics.Count -ne $afterDiagnostics.Count) {
+        $script:suppressedByFailure = "diagnostic count changed ($($beforeDiagnostics.Count) -> $($afterDiagnostics.Count))"
+        return $false
+    }
+    $added = 0
+    for ($index = 0; $index -lt $afterDiagnostics.Count; $index++) {
+        $addedDiagnostic = $afterDiagnostics[$index]
+        $baselineDiagnostic = $beforeDiagnostics[$index]
+        # Property names are matched case-sensitively, so `SuppressedBy` is a
+        # different member and cannot stand in for the documented field.
+        $baselineFields = @($baselineDiagnostic.PSObject.Properties | Where-Object { $_.Name -ceq 'suppressedBy' })
+        if ($baselineFields.Count -gt 0) {
+            $script:suppressedByFailure = 'the baseline document already carries suppressedBy, so the difference is not this addition'
+            return $false
+        }
+        $headFields = @($addedDiagnostic.PSObject.Properties | Where-Object { $_.Name -ceq 'suppressedBy' })
+        if ($headFields.Count -ne 1) {
+            $script:suppressedByFailure = 'a diagnostic did not gain suppressedBy'
+            return $false
+        }
+        $value = $headFields[0].Value
+        if ("$($addedDiagnostic.suppressed)" -eq 'true') {
+            if ($null -eq $value) {
+                $script:suppressedByFailure = 'a suppressed finding carries no directive'
+                return $false
+            }
+            if ($value -isnot [pscustomobject]) {
+                $script:suppressedByFailure = 'the directive is not an object'
+                return $false
+            }
+            $names = @($value.PSObject.Properties.Name | Sort-Object)
+            if (($names -join ',') -cne 'mode,position') {
+                $script:suppressedByFailure = "the directive carries fields beyond mode and position ($($names -join ', '))"
+                return $false
+            }
+            # A singleton array interpolates to the mode name, so the type is
+            # checked before the enum rather than trusting the string form.
+            if ($value.mode -isnot [string]) {
+                $script:suppressedByFailure = 'the directive mode is not a string'
+                return $false
+            }
+            if ("$($value.mode)" -cnotin @('disable-line', 'disable-next-line')) {
+                $script:suppressedByFailure = "unknown directive mode '$($value.mode)'"
+                return $false
+            }
+            if ($null -eq $value.position) {
+                $script:suppressedByFailure = 'the directive has no position'
+                return $false
+            }
+            $positionNames = @($value.position.PSObject.Properties.Name | Sort-Object)
+            if (($positionNames -join ',') -cne 'byteOffset,column,line') {
+                $script:suppressedByFailure = "the directive position carries fields beyond byteOffset, line and column ($($positionNames -join ', '))"
+                return $false
+            }
+            foreach ($field in @(@{ Name = 'byteOffset'; Minimum = 0 }, @{ Name = 'line'; Minimum = 1 }, @{ Name = 'column'; Minimum = 1 })) {
+                $number = $value.position.($field.Name)
+                if (-not (($number -is [int]) -or ($number -is [long])) -or $number -lt $field.Minimum) {
+                    $script:suppressedByFailure = "the directive position $($field.Name) is not an integer >= $($field.Minimum)"
+                    return $false
+                }
+            }
+        } elseif ($null -ne $value) {
+            $script:suppressedByFailure = 'an active finding carries a directive'
+            return $false
+        }
+        $added++
+    }
+    if ($added -lt 1) {
+        $script:suppressedByFailure = 'no diagnostic gained suppressedBy, so the difference is unexplained'
+        return $false
+    }
+    # The remaining documents must agree once the accepted field is removed, so
+    # the members are stripped from HEAD's raw text and what is left is compared
+    # against the baseline text byte for byte — parsing and re-serializing would
+    # also hide a whitespace, escape or case difference elsewhere in the document.
+    $beforeText = [Text.Encoding]::UTF8.GetString($BeforeBytes)
+    $afterText = [Text.Encoding]::UTF8.GetString($AfterBytes)
+    $stripped = Remove-SuppressedByMembers $afterText
+    if ($null -eq $stripped) {
+        $script:suppressedByFailure = 'the directive is not the last member of the diagnostic, so the addition cannot be removed cleanly'
+        return $false
+    }
+    if ($script:suppressedByRemovals -ne $added) {
+        $script:suppressedByFailure = "the document carries suppressedBy in $($script:suppressedByRemovals) place(s) but $added diagnostic(s) gained it"
+        return $false
+    }
+    if ($beforeText -cne $stripped) {
+        $script:suppressedByFailure = 'a field other than suppressedBy differs; the remaining documents are not byte-identical'
+        return $false
+    }
+    $script:suppressedByFields = $added
+    return $true
 }
 
 if ($SelfTest) {
@@ -109,22 +355,25 @@ if ($SelfTest) {
     # exists for: an earlier version skipped the failure check entirely when the
     # SARIF stdout exception applied, so a changed exit code or stderr passed.
     $rows = @(
-        @{ Name = 'all equal'; Exit = $true; Out = $true; Err = $true; Sarif = $false; Accept = $true },
-        @{ Name = 'stdout differs, no exception'; Exit = $true; Out = $false; Err = $true; Sarif = $false; Accept = $false },
-        @{ Name = 'stdout differs, driver rule added'; Exit = $true; Out = $false; Err = $true; Sarif = $true; Accept = $true },
-        @{ Name = 'exit differs'; Exit = $false; Out = $true; Err = $true; Sarif = $false; Accept = $false },
-        @{ Name = 'exit differs, driver rule added'; Exit = $false; Out = $false; Err = $true; Sarif = $true; Accept = $false },
-        @{ Name = 'stderr differs'; Exit = $true; Out = $true; Err = $false; Sarif = $false; Accept = $false },
-        @{ Name = 'stderr differs, driver rule added'; Exit = $true; Out = $false; Err = $false; Sarif = $true; Accept = $false },
-        @{ Name = 'exit and stderr differ, driver rule added'; Exit = $false; Out = $false; Err = $false; Sarif = $true; Accept = $false }
+        @{ Name = 'all equal'; Exit = $true; Out = $true; Err = $true; Sarif = $false; Json = $false; Accept = $true },
+        @{ Name = 'stdout differs, no exception'; Exit = $true; Out = $false; Err = $true; Sarif = $false; Json = $false; Accept = $false },
+        @{ Name = 'stdout differs, driver rule added'; Exit = $true; Out = $false; Err = $true; Sarif = $true; Json = $false; Accept = $true },
+        @{ Name = 'exit differs'; Exit = $false; Out = $true; Err = $true; Sarif = $false; Json = $false; Accept = $false },
+        @{ Name = 'exit differs, driver rule added'; Exit = $false; Out = $false; Err = $true; Sarif = $true; Json = $false; Accept = $false },
+        @{ Name = 'stderr differs'; Exit = $true; Out = $true; Err = $false; Sarif = $false; Json = $false; Accept = $false },
+        @{ Name = 'stderr differs, driver rule added'; Exit = $true; Out = $false; Err = $false; Sarif = $true; Json = $false; Accept = $false },
+        @{ Name = 'exit and stderr differ, driver rule added'; Exit = $false; Out = $false; Err = $false; Sarif = $true; Json = $false; Accept = $false },
+        @{ Name = 'stdout differs, suppressedBy added'; Exit = $true; Out = $false; Err = $true; Sarif = $false; Json = $true; Accept = $true },
+        @{ Name = 'exit differs, suppressedBy added'; Exit = $false; Out = $false; Err = $true; Sarif = $false; Json = $true; Accept = $false },
+        @{ Name = 'stderr differs, suppressedBy added'; Exit = $true; Out = $false; Err = $false; Sarif = $false; Json = $true; Accept = $false }
     )
     foreach ($row in $rows) {
-        $actual = Test-ComparisonAccepted -SameExit $row.Exit -SameOut $row.Out -SameErr $row.Err -SarifStdoutAccepted $row.Sarif
+        $actual = Test-ComparisonAccepted -SameExit $row.Exit -SameOut $row.Out -SameErr $row.Err -SarifStdoutAccepted $row.Sarif -JsonStdoutAccepted $row.Json
         if ($actual -ne $row.Accept) {
             throw "Comparison decision self-check failed for '$($row.Name)': expected accepted=$($row.Accept), got $actual"
         }
     }
-    Write-Output "Comparison decision self-check passed ($($rows.Count) rows): the SARIF exception relaxes stdout only, never the exit code or stderr."
+    Write-Output "Comparison decision self-check passed ($($rows.Count) rows): each exception relaxes stdout only, never the exit code or stderr."
 
     # Rows for the registry fixable flip. Each row is a pair of driver-rule
     # entries; only the first may be accepted, and every other row shows that a
@@ -150,6 +399,97 @@ if ($SelfTest) {
         }
     }
     Write-Output "Registry flip self-check passed ($($flipRows.Count) rows): only a false -> true fixable flip with its own help sentence is accepted."
+
+    # Rows for the additive JSON field. Each row is a baseline document and a
+    # HEAD document; only the first may be accepted, and every other row shows
+    # that a neighbouring defect still fails the gate.
+    $envelope = '{"schemaVersion":1,"tool":{"name":"verse-lint","version":"0.1.0"},"diagnostics":[@DIAGNOSTICS@],"executionErrors":[],"summary":{"filesChecked":1,"filesChanged":0,"errors":1,"warnings":0,"suppressed":0,"complete":true}}'
+    function New-Envelope([string]$Diagnostics) { return $envelope.Replace('@DIAGNOSTICS@', $Diagnostics) }
+    function New-DiagnosticWithoutDirective([bool]$Suppressed = $false) {
+        $diagnostic = New-Diagnostic -Suppressed $Suppressed | ConvertFrom-Json
+        $diagnostic.PSObject.Properties.Remove('suppressedBy')
+        return $diagnostic | ConvertTo-Json -Depth 100 -Compress
+    }
+    $jsonRows = @(
+        @{
+            Name = 'one suppressed diagnostic gains its directive'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true)); After = (New-Envelope (New-Diagnostic $true)); Accept = $true
+        },
+        @{
+            Name = 'an active diagnostic gains a null directive'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $false)); After = (New-Envelope (New-Diagnostic $false)); Accept = $true
+        },
+        @{
+            Name = 'the directive is added but another field changed too'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"errors":1', '"errors":2')); Accept = $false
+        },
+        @{
+            Name = 'a suppressed diagnostic keeps a null directive'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true)); After = (New-Envelope (New-Diagnostic $false)); Accept = $false
+        },
+        @{
+            Name = 'an active diagnostic gains a directive'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $false)); After = (New-Envelope (New-Diagnostic $true)); Accept = $false
+        },
+        @{
+            Name = 'an unknown directive mode'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true)); After = (New-Envelope (New-Diagnostic $true -Mode 'disable-forever')); Accept = $false
+        },
+        @{
+            Name = 'an extra property inside the directive'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = (New-Envelope (New-Diagnostic $true -Position ([pscustomobject]@{ byteOffset = 9; line = 2; column = 1; extra = 1 }))); Accept = $false
+        },
+        @{
+            Name = 'a non-integer directive position'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = (New-Envelope (New-Diagnostic $true -Position ([pscustomobject]@{ byteOffset = 9.5; line = 2; column = 1 }))); Accept = $false
+        },
+        @{
+            Name = 'the baseline already carries the directive'
+            Before = (New-Envelope (New-Diagnostic $true)); After = (New-Envelope (New-Diagnostic $true)); Accept = $false
+        },
+        @{
+            Name = 'the directive is added but the rest of the document is reformatted'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"filesChanged":0', '"filesChanged": 0')); Accept = $false
+        },
+        @{
+            Name = 'the directive is added but another value changes case'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('Trailing whitespace', 'TRAILING WHITESPACE')); Accept = $false
+        },
+        @{
+            Name = 'the directive is added but another string changes its escape spelling'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"path":"a.verse"', '"path":"\u0061.verse"')); Accept = $false
+        },
+        @{
+            Name = 'the directive is added under a wrongly cased member name'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"suppressedBy"', '"SuppressedBy"')); Accept = $false
+        },
+        @{
+            Name = 'a singleton array as the directive mode'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"mode":"disable-next-line"', '"mode":["disable-line"]')); Accept = $false
+        },
+        @{
+            Name = 'a wrongly cased mode member inside the directive'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"mode":"disable-next-line"', '"Mode":"disable-next-line"')); Accept = $false
+        }
+    )
+    foreach ($row in $jsonRows) {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($row.Before)
+        $headBytes = [Text.Encoding]::UTF8.GetBytes($row.After)
+        $actual = Test-SuppressedByAddition $bytes $headBytes
+        if ($actual -ne $row.Accept) {
+            throw "suppressedBy self-check failed for '$($row.Name)': expected accepted=$($row.Accept), got $actual ($($script:suppressedByFailure))"
+        }
+    }
+    Write-Output "suppressedBy self-check passed ($($jsonRows.Count) rows): only a well-formed additive directive on every diagnostic is accepted and the remaining text stays byte-identical."
     exit 0
 }
 if ($Profile -notin @('release', 'dev')) { throw "Unsupported profile '$Profile'; use release or dev" }
@@ -382,7 +722,7 @@ try {
     }
 
     function Compare-Case {
-        param([string]$Name, [string[]]$Arguments, [string]$InputText)
+        param([string]$Name, [string]$Format, [string[]]$Arguments, [string]$InputText)
         $limit = if ($Name -like 'corpus-*') { 60000 } else { 15000 }
         if ($PSBoundParameters.ContainsKey('InputText')) {
             $before = Invoke-Captured -Exe $baselineExe -WorkingDirectory $FixtureDir -Arguments $Arguments -InputText $InputText -TimeoutMs $limit
@@ -401,12 +741,26 @@ try {
         # stand in for byte equality without weakening any other comparison.
         $sarifOnly = $false
         $flagChanges = 0
-        if (-not $sameOut -and $Name -like '*sarif*') {
+        if (-not $sameOut -and $Format -eq 'sarif') {
             $sarifOnly = Test-SarifAddsOnlyDriverRules $before.Stdout $after.Stdout
             if ($sarifOnly) { $flagChanges = $script:driverRuleFlagChanges }
             if (-not $sarifOnly) {
                 $reason = $script:driverRuleFailure
                 $failures.Add("MISMATCH $Name [$($Arguments -join ' ')]: SARIF differs beyond the registry-derived driver rule list ($reason)")
+            }
+        }
+        # A JSON case may differ from the baseline in exactly one documented way:
+        # every diagnostic gains the additive `suppressedBy` field. The structural
+        # check below proves that is the whole difference, so it can stand in for
+        # byte equality without weakening any other comparison.
+        $jsonOnly = $false
+        $suppressedByFields = 0
+        if (-not $sameOut -and $Format -eq 'json') {
+            $jsonOnly = Test-SuppressedByAddition $before.Stdout $after.Stdout
+            if ($jsonOnly) { $suppressedByFields = $script:suppressedByFields }
+            if (-not $jsonOnly) {
+                $reason = $script:suppressedByFailure
+                $failures.Add("MISMATCH $Name [$($Arguments -join ' ')]: JSON differs beyond the additive suppressedBy field ($reason)")
             }
         }
         $comparisons.Add([pscustomobject]@{
@@ -418,17 +772,19 @@ try {
                 stderrSame       = $sameErr
                 sarifDriverRuleAdded = $sarifOnly
                 sarifFixableFlagChanges = $flagChanges
+                jsonSuppressedByAddition = $jsonOnly
+                suppressedByFields = $suppressedByFields
                 stdoutSha256     = (Get-HexDigest $after.Stdout)
                 stdoutBytes      = $after.Stdout.Length
             })
-        # The exception above is about stdout only. A differing exit code or a
-        # differing stderr fails every case, SARIF included, so that check cannot
-        # be skipped when `$sarifOnly` is `$true`.
-        if (-not (Test-ComparisonAccepted -SameExit $sameExit -SameOut $sameOut -SameErr $sameErr -SarifStdoutAccepted $sarifOnly)) {
-            $detail = "MISMATCH $Name [$($Arguments -join ' ')]: exit $($before.ExitCode)->$($after.ExitCode), stdoutSame=$sameOut, stderrSame=$sameErr, driverRuleAdditionAccepted=$sarifOnly"
-            # An accepted SARIF stdout difference is explained by the report field,
-            # so dumping two whole documents would only bury the real defect.
-            if (-not $sameOut -and -not $sarifOnly) {
+        # Both exceptions are about stdout only. A differing exit code or a
+        # differing stderr fails every case, so that check cannot be skipped
+        # when an exception applies.
+        if (-not (Test-ComparisonAccepted -SameExit $sameExit -SameOut $sameOut -SameErr $sameErr -SarifStdoutAccepted $sarifOnly -JsonStdoutAccepted $jsonOnly)) {
+            $detail = "MISMATCH $Name [$($Arguments -join ' ')]: exit $($before.ExitCode)->$($after.ExitCode), stdoutSame=$sameOut, stderrSame=$sameErr, driverRuleAdditionAccepted=$sarifOnly, suppressedByAdditionAccepted=$jsonOnly"
+            # An accepted stdout difference is explained by the report field, so
+            # dumping two whole documents would only bury the real defect.
+            if (-not $sameOut -and -not $sarifOnly -and -not $jsonOnly) {
                 $detail += "`n  baseline stdout:`n$([Text.Encoding]::UTF8.GetString($before.Stdout))"
                 $detail += "`n  head stdout:`n$([Text.Encoding]::UTF8.GetString($after.Stdout))"
             }
@@ -445,7 +801,7 @@ try {
         foreach ($format in $formats) {
             foreach ($selection in $selections) {
                 $arguments = @($fixture.Name, "--output-format=$format") + $selection.Extra
-                Compare-Case -Name "$($fixture.Name)/$format/$($selection.Name)" -Arguments $arguments | Out-Null
+                Compare-Case -Name "$($fixture.Name)/$format/$($selection.Name)" -Format $format -Arguments $arguments | Out-Null
             }
         }
     }
@@ -453,13 +809,13 @@ try {
     foreach ($format in $formats) {
         foreach ($selection in $selections) {
             $arguments = @('.', "--output-format=$format") + $selection.Extra
-            $corpus["$format/$($selection.Name)"] = Compare-Case -Name "corpus-$format/$($selection.Name)" -Arguments $arguments
+            $corpus["$format/$($selection.Name)"] = Compare-Case -Name "corpus-$format/$($selection.Name)" -Format $format -Arguments $arguments
         }
     }
     foreach ($name in $stdinFixtures) {
         $text = [IO.File]::ReadAllText((Join-Path $FixtureDir $name))
         foreach ($format in $formats) {
-            Compare-Case -Name "stdin-$name/$format" -Arguments @('-', '--stdin-filepath=virtual.verse', "--output-format=$format") -InputText $text | Out-Null
+            Compare-Case -Name "stdin-$name/$format" -Format $format -Arguments @('-', '--stdin-filepath=virtual.verse', "--output-format=$format") -InputText $text | Out-Null
         }
     }
 
@@ -499,6 +855,8 @@ try {
         formatsExercised = $formatsSeen
         sarifDriverRuleAdditionCount = @($comparisons | Where-Object { $_.sarifDriverRuleAdded }).Count
         sarifFixableFlagChangeCount = @($comparisons | Where-Object { $_.sarifFixableFlagChanges -gt 0 }).Count
+        jsonSuppressedByAdditionCount = @($comparisons | Where-Object { $_.jsonSuppressedByAddition }).Count
+        suppressedByFieldCount = @($comparisons | Where-Object { $_.suppressedByFields -gt 0 } | ForEach-Object { $_.suppressedByFields } | Measure-Object -Sum).Sum
         mismatchCount    = $failures.Count
         results          = $comparisons
     } | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $ReportDir 'report.json') -Encoding utf8
@@ -507,14 +865,19 @@ try {
         foreach ($failure in $failures) { Write-Output $failure }
         throw "Pattern parity failed: $($failures.Count) of $($comparisons.Count) comparisons differ between $baseSha and $headSha"
     }
-    # State exactly what was proven: byte equality everywhere except the SARIF
-    # cases whose only difference was registry-derived driver rule metadata.
+    # State exactly what was proven: byte equality everywhere except the cases
+    # whose only difference was one of the two documented exceptions.
     $added = @($comparisons | Where-Object { $_.sarifDriverRuleAdded }).Count
     $flags = @($comparisons | Where-Object { $_.sarifFixableFlagChanges -gt 0 }).Count
-    $byteExact = $comparisons.Count - $added
+    $json = @($comparisons | Where-Object { $_.jsonSuppressedByAddition }).Count
+    $fields = @($comparisons | Where-Object { $_.suppressedByFields -gt 0 } | ForEach-Object { $_.suppressedByFields } | Measure-Object -Sum).Sum
+    $byteExact = $comparisons.Count - $added - $json
     $summary = "Pattern parity: BYTE-IDENTICAL across $byteExact comparisons ($($fixtures.Count) fixtures x text/JSON/SARIF + corpus and stdin runs) between $baseSha and $headSha."
     if ($added -gt 0) {
         $summary += " A further $added SARIF comparison(s) differ only by registry-derived driver rule entries — an added rule or a rule flipped to fixable — with every other SARIF field and every other driver rule field unchanged; see sarifDriverRuleAdded and sarifFixableFlagChanges in the report."
+    }
+    if ($json -gt 0) {
+        $summary += " A further $json JSON comparison(s) differ only by the additive suppressedBy field on $fields diagnostic(s) — well formed for each diagnostic's own suppressed boolean — with every other field of the document unchanged; see jsonSuppressedByAddition and suppressedByFields in the report."
     }
     Write-Output $summary
 } finally {

@@ -342,6 +342,24 @@ The flag changes reporting only:
 - JSON sets the per-diagnostic `suppressed` boolean, present on every diagnostic
   in every run. `summary.suppressed` keeps its meaning and still counts these
   findings; `errors`, `warnings` and SARIF `results` count only active ones.
+- JSON also carries `suppressedBy` on every diagnostic: the directive that
+  removed the finding, so a reviewer does not have to re-read the file to find
+  it. It is `null` on an active finding and an object otherwise:
+
+  ```json
+  "suppressedBy": {
+    "mode": "disable-next-line",
+    "position": { "byteOffset": 9, "line": 2, "column": 1 }
+  }
+  ```
+
+  `mode` is `disable-line` or `disable-next-line`. `position` is the directive
+  comment's `#` token start, with the same half-open byte-offset and one-based
+  line/Unicode-scalar column rules as `range` below. When two directives reach
+  the same finding (`disable-next-line` above it and `disable-line` on its own
+  line), the earlier one is reported; one directive naming several IDs reports
+  the same `mode` and `position` to each finding it removed. The rule and the
+  tie-break are in [suppressions](suppressions.md).
 - [GitHub annotations](#github-annotations) report a shown suppressed finding as
   `::notice`, which cannot fail a check run or change the exit code.
 - SARIF omits suppressed findings from `results` (see [SARIF](sarif.md)); the run
@@ -354,14 +372,16 @@ budget, as before. `--show-suppressed --show-config` is rejected like every othe
 
 With `--fix`, a suppressed finding is reported at its position in the **saved**
 source, consistent with how active diagnostics are reported after a successful
-write. A file the run could not save keeps inspected-original positions, which
-the execution error states explicitly; the same applies without the flag.
+write. `suppressedBy` describes the same document, so its `position` is
+re-derived from the saved source too and never points at a pre-write offset. A
+file the run could not save keeps inspected-original positions, which the
+execution error states explicitly; the same applies without the flag.
 
-The JSON addition is additive: existing fields keep their meaning and the new
-boolean is always present, so a consumer that ignores unknown fields keeps
-working. `schemaVersion` therefore stays `1`, and
-[diagnostics.schema.json](diagnostics.schema.json) documents `suppressed` as
-required in the same release.
+The JSON addition is additive: existing fields keep their meaning, and the new
+`suppressed` boolean and `suppressedBy` are always present, so a consumer that
+ignores unknown fields keeps working. `schemaVersion` therefore stays `1`, and
+[diagnostics.schema.json](diagnostics.schema.json) documents both as required in
+the same release.
 
 ## Fix preview with `--fix --diff`
 
@@ -440,10 +460,13 @@ job and a JSON summary read — are in
 [editor, pre-commit and CI integration](integration.md). They add no flag and
 describe no behaviour this section does not define.
 
-- Every diagnostic has path, ruleId, severity, message, range, fixable and
-  suppressed. `severity` is the effective value after `[lint.severity]`.
-  `suppressed` is always present: `false` for a reported finding and `true` for
-  a finding `--show-suppressed` listed after a directive removed it.
+- Every diagnostic has path, ruleId, severity, message, range, fixable,
+  suppressed and suppressedBy. `severity` is the effective value after
+  `[lint.severity]`. `suppressed` is always present: `false` for a reported
+  finding and `true` for a finding `--show-suppressed` listed after a directive
+  removed it. `suppressedBy` is always present too: `null` for a reported
+  finding, and otherwise the directive's `mode` and `#` `position` as
+  [suppressed findings](#suppressed-findings) describes.
 - Range is half-open. Start/end contain zero-based UTF-8 byteOffset including
   BOM, and one-based line/Unicode-scalar column excluding initial BOM. Columns
   are not visual widths or UTF-16 units. CRLF counts as one line ending.

@@ -27,6 +27,32 @@ Only diagnostics from selected, non-ignored rules contribute to `suppressed`.
 They are removed from ordinary output, but count toward the 10,000-finding
 resource bound. `--show-suppressed` lists them again for review: text appends
 ` (suppressed)` after the message, JSON sets the per-diagnostic `suppressed`
-boolean, and SARIF keeps them out of `results`. They never affect the exit code.
+boolean and also `suppressedBy`, and SARIF keeps them out of `results`. They
+never affect the exit code.
+
+`suppressedBy` names the directive that removed the finding, so a reviewer
+jumps straight to it instead of re-reading the file:
+
+```json
+"suppressedBy": {
+  "mode": "disable-line",
+  "position": { "byteOffset": 120, "line": 4, "column": 18 }
+}
+```
+
+`position` is the directive comment's `#` token start, in the same half-open
+byte-offset and one-based line/Unicode-scalar column terms the diagnostic
+`range` uses. `mode` is exactly `disable-line` or `disable-next-line`, the two
+modes above. The field is `null` on every active finding and is set wherever
+`suppressed` is set, so the two can never disagree; `--fix` re-derives both from
+the **saved** source, which is the document a shown suppressed finding's own
+position refers to.
+
+Two directives can remove one finding at once: `disable-next-line` on the line
+above and `disable-line` on the finding's own line. `suppressedBy` reports the
+**earlier** directive, the smaller byte offset, so one finding names one
+directive. A single directive naming several IDs (`V1001,V2001`) is shared: each
+finding it removed reports the same `mode` and `position`.
+
 There is no unused-directive cleanup and no automatic deletion of stale
 suppressions; deciding that a directive is obsolete stays a human edit.

@@ -126,6 +126,7 @@ mod tests {
             },
             fixable: true,
             suppressed: false,
+            suppressed_by: None,
         }
     }
 

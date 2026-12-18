@@ -44,7 +44,7 @@
     },
     "diagnostic": {
       "type": "object", "additionalProperties": false,
-      "required": ["path", "ruleId", "severity", "message", "range", "fixable", "suppressed"],
+      "required": ["path", "ruleId", "severity", "message", "range", "fixable", "suppressed", "suppressedBy"],
       "properties": {
         "path": { "type": "string" },
         "ruleId": { "type": "string", "pattern": "^V[0-9]{4}$" },
@@ -52,10 +52,21 @@
         "message": { "type": "string" },
         "fixable": { "type": "boolean" },
         "suppressed": { "type": "boolean" },
+        "suppressedBy": {
+          "anyOf": [ { "type": "null" }, { "$ref": "#/definitions/suppressedBy" } ]
+        },
         "range": {
           "type": "object", "additionalProperties": false, "required": ["start", "end"],
           "properties": { "start": { "$ref": "#/definitions/position" }, "end": { "$ref": "#/definitions/position" } }
         }
+      }
+    },
+    "suppressedBy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["mode", "position"],
+      "properties": {
+        "mode": { "enum": ["disable-line", "disable-next-line"] },
+        "position": { "$ref": "#/definitions/position" }
       }
     }
   }
