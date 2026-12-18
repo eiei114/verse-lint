@@ -42,11 +42,16 @@
 # JSON case is accepted when the field is the whole difference: the field is
 # absent from every baseline diagnostic, present on every HEAD diagnostic, its
 # removed value is well formed for that diagnostic's own `suppressed` boolean,
-# and the rest of the document is byte-identical once the field is removed. A
+# and the rest of the document is byte-identical once the field is removed. The
+# renderer emits the field as the last member of every diagnostic object, so the
+# member is removed from HEAD's raw JSON text together with the comma in front
+# of it and the remaining text is compared against the baseline text byte for
+# byte — a formatting, escape or case difference anywhere else still fails. A
 # document where no diagnostic gained the field, a suppressed finding without a
-# directive, an active finding with one, an unknown mode or an extra property
-# inside the directive all still fail, and every text and SARIF comparison stays
-# byte-exact. The acceptance is recorded per case in the report as
+# directive, an active finding with one, an unknown mode, a mode that is not a
+# string or an extra property inside the directive all still fail, and every
+# text and SARIF comparison stays byte-exact. The acceptance is recorded per case
+# in the report as
 # `jsonSuppressedByAddition` and `suppressedByFields`.
 #
 # Local artifact: the JSON report under `target/verification/baseline-parity/`
@@ -139,19 +144,108 @@ function New-Diagnostic {
     return $diagnostic | ConvertTo-Json -Depth 100 -Compress
 }
 
+# The end offset (exclusive) of the JSON value that starts at `$Start`: a string,
+# a balanced object or array, or a token such as `null`. The suppression exception
+# only ever sees `null` and the directive object, so an unexpected value shape is
+# still scanned to its real end instead of assumed.
+function Find-JsonValueEnd {
+    param([string]$Text, [int]$Start)
+    if ($Start -ge $Text.Length) { return $Start }
+    $first = $Text[$Start]
+    if ($first -eq [char]'{' -or $first -eq [char]'[') {
+        $depth = 0
+        $cursor = $Start
+        while ($cursor -lt $Text.Length) {
+            $char = $Text[$cursor]
+            if ($char -eq [char]'"') {
+                $cursor++
+                while ($cursor -lt $Text.Length) {
+                    if ($Text[$cursor] -eq [char]'\') { $cursor += 2; continue }
+                    if ($Text[$cursor] -eq [char]'"') { $cursor++; break }
+                    $cursor++
+                }
+                continue
+            }
+            if ($char -eq [char]'{' -or $char -eq [char]'[') {
+                $depth++
+            } elseif ($char -eq [char]'}' -or $char -eq [char]']') {
+                $depth--
+                if ($depth -eq 0) { return $cursor + 1 }
+            }
+            $cursor++
+        }
+        return $cursor
+    }
+    if ($first -eq [char]'"') {
+        $cursor = $Start + 1
+        while ($cursor -lt $Text.Length) {
+            if ($Text[$cursor] -eq [char]'\') { $cursor += 2; continue }
+            if ($Text[$cursor] -eq [char]'"') { return $cursor + 1 }
+            $cursor++
+        }
+        return $cursor
+    }
+    $cursor = $Start
+    while ($cursor -lt $Text.Length -and $Text[$cursor] -notin ',', '}', ']' -and -not [char]::IsWhiteSpace($Text[$cursor])) { $cursor++ }
+    return $cursor
+}
+
+# Removes every `"suppressedBy"` member from a JSON document and returns the text
+# that remains, so the rest of the comparison stays byte-exact. The renderer emits
+# the field last in each diagnostic object, so the comma in front of the member is
+# removed with it and no neighbouring member keeps a stray comma. Sets
+# `$script:suppressedByRemovals` to the number of members removed and returns
+# `$null` when the member is not last, which this exception cannot accept.
+function Remove-SuppressedByMembers {
+    param([string]$Text)
+    $script:suppressedByRemovals = 0
+    $pieces = [Text.StringBuilder]::new()
+    $cursor = 0
+    $index = 0
+    while ($index -lt $Text.Length) {
+        if ($Text[$index] -ne [char]'"') { $index++; continue }
+        $start = $index
+        $index++
+        while ($index -lt $Text.Length) {
+            if ($Text[$index] -eq [char]'\') { $index += 2; continue }
+            if ($Text[$index] -eq [char]'"') { $index++; break }
+            $index++
+        }
+        if (($index - $start) -lt 2) { continue }
+        if ($Text.Substring($start + 1, $index - $start - 2) -cne 'suppressedBy') { continue }
+        $afterName = $index
+        while ($afterName -lt $Text.Length -and [char]::IsWhiteSpace($Text[$afterName])) { $afterName++ }
+        if ($afterName -ge $Text.Length -or $Text[$afterName] -ne [char]':') { continue }
+        $afterName++
+        while ($afterName -lt $Text.Length -and [char]::IsWhiteSpace($Text[$afterName])) { $afterName++ }
+        $valueEnd = Find-JsonValueEnd -Text $Text -Start $afterName
+        $comma = $start - 1
+        while ($comma -ge 0 -and [char]::IsWhiteSpace($Text[$comma])) { $comma-- }
+        if ($comma -lt 0 -or $Text[$comma] -ne [char]',') { return $null }
+        [void]$pieces.Append($Text.Substring($cursor, $comma - $cursor))
+        $cursor = $valueEnd
+        $index = $valueEnd
+        $script:suppressedByRemovals++
+    }
+    [void]$pieces.Append($Text.Substring($cursor))
+    return $pieces.ToString()
+}
+
 # The one additive JSON change this sweep accepts: every diagnostic gains
 # `suppressedBy`, `null` on an active finding and the removing directive's `mode`
-# and `#` `position` on a suppressed one. The field is removed from HEAD's
-# document and every removed value is checked against that diagnostic's own
-# `suppressed` boolean; the remaining documents must then be identical. Anything
-# else — a field added somewhere else, a changed value, a directive on an active
-# finding, no directive on a suppressed one, an unknown mode, an extra property
-# or a non-integer position — is a mismatch. Returns $true only in the accepted
-# case and leaves the reason in `$script:suppressedByFailure`.
+# and `#` `position` on a suppressed one. The field's member is removed from HEAD's
+# text, its value is checked against that diagnostic's own `suppressed` boolean,
+# and the remaining text must then equal the baseline document byte for byte. Field
+# names are compared case-sensitively. Anything else — a field added somewhere
+# else, a changed value, a changed spelling of any other value, a directive on an
+# active finding, no directive on a suppressed one, an unknown or non-string mode,
+# an extra property or a non-integer position — is a mismatch. Returns $true only
+# in the accepted case and leaves the reason in `$script:suppressedByFailure`.
 function Test-SuppressedByAddition {
     param([byte[]]$BeforeBytes, [byte[]]$AfterBytes)
     $script:suppressedByFailure = $null
     $script:suppressedByFields = 0
+    $script:suppressedByRemovals = 0
     try {
         $before = [Text.Encoding]::UTF8.GetString($BeforeBytes) | ConvertFrom-Json -Depth 100
         $after = [Text.Encoding]::UTF8.GetString($AfterBytes) | ConvertFrom-Json -Depth 100
@@ -169,24 +263,37 @@ function Test-SuppressedByAddition {
     for ($index = 0; $index -lt $afterDiagnostics.Count; $index++) {
         $addedDiagnostic = $afterDiagnostics[$index]
         $baselineDiagnostic = $beforeDiagnostics[$index]
-        if ($null -ne $baselineDiagnostic.PSObject.Properties['suppressedBy']) {
+        # Property names are matched case-sensitively, so `SuppressedBy` is a
+        # different member and cannot stand in for the documented field.
+        $baselineFields = @($baselineDiagnostic.PSObject.Properties | Where-Object { $_.Name -ceq 'suppressedBy' })
+        if ($baselineFields.Count -gt 0) {
             $script:suppressedByFailure = 'the baseline document already carries suppressedBy, so the difference is not this addition'
             return $false
         }
-        $property = $addedDiagnostic.PSObject.Properties['suppressedBy']
-        if ($null -eq $property) {
+        $headFields = @($addedDiagnostic.PSObject.Properties | Where-Object { $_.Name -ceq 'suppressedBy' })
+        if ($headFields.Count -ne 1) {
             $script:suppressedByFailure = 'a diagnostic did not gain suppressedBy'
             return $false
         }
-        $value = $property.Value
+        $value = $headFields[0].Value
         if ("$($addedDiagnostic.suppressed)" -eq 'true') {
             if ($null -eq $value) {
                 $script:suppressedByFailure = 'a suppressed finding carries no directive'
                 return $false
             }
+            if ($value -isnot [pscustomobject]) {
+                $script:suppressedByFailure = 'the directive is not an object'
+                return $false
+            }
             $names = @($value.PSObject.Properties.Name | Sort-Object)
-            if (($names -join ',') -ne 'mode,position') {
+            if (($names -join ',') -cne 'mode,position') {
                 $script:suppressedByFailure = "the directive carries fields beyond mode and position ($($names -join ', '))"
+                return $false
+            }
+            # A singleton array interpolates to the mode name, so the type is
+            # checked before the enum rather than trusting the string form.
+            if ($value.mode -isnot [string]) {
+                $script:suppressedByFailure = 'the directive mode is not a string'
                 return $false
             }
             if ("$($value.mode)" -cnotin @('disable-line', 'disable-next-line')) {
@@ -198,7 +305,7 @@ function Test-SuppressedByAddition {
                 return $false
             }
             $positionNames = @($value.position.PSObject.Properties.Name | Sort-Object)
-            if (($positionNames -join ',') -ne 'byteOffset,column,line') {
+            if (($positionNames -join ',') -cne 'byteOffset,column,line') {
                 $script:suppressedByFailure = "the directive position carries fields beyond byteOffset, line and column ($($positionNames -join ', '))"
                 return $false
             }
@@ -213,19 +320,29 @@ function Test-SuppressedByAddition {
             $script:suppressedByFailure = 'an active finding carries a directive'
             return $false
         }
-        $addedDiagnostic.PSObject.Properties.Remove('suppressedBy')
         $added++
-    }
-    # The remaining documents must agree once the accepted field is removed, so
-    # every other field, count and value in the document is still compared.
-    $beforeRest = $before | ConvertTo-Json -Depth 100 -Compress
-    $afterRest = $after | ConvertTo-Json -Depth 100 -Compress
-    if ($beforeRest -ne $afterRest) {
-        $script:suppressedByFailure = 'a field other than suppressedBy differs'
-        return $false
     }
     if ($added -lt 1) {
         $script:suppressedByFailure = 'no diagnostic gained suppressedBy, so the difference is unexplained'
+        return $false
+    }
+    # The remaining documents must agree once the accepted field is removed, so
+    # the members are stripped from HEAD's raw text and what is left is compared
+    # against the baseline text byte for byte — parsing and re-serializing would
+    # also hide a whitespace, escape or case difference elsewhere in the document.
+    $beforeText = [Text.Encoding]::UTF8.GetString($BeforeBytes)
+    $afterText = [Text.Encoding]::UTF8.GetString($AfterBytes)
+    $stripped = Remove-SuppressedByMembers $afterText
+    if ($null -eq $stripped) {
+        $script:suppressedByFailure = 'the directive is not the last member of the diagnostic, so the addition cannot be removed cleanly'
+        return $false
+    }
+    if ($script:suppressedByRemovals -ne $added) {
+        $script:suppressedByFailure = "the document carries suppressedBy in $($script:suppressedByRemovals) place(s) but $added diagnostic(s) gained it"
+        return $false
+    }
+    if ($beforeText -cne $stripped) {
+        $script:suppressedByFailure = 'a field other than suppressedBy differs; the remaining documents are not byte-identical'
         return $false
     }
     $script:suppressedByFields = $added
@@ -332,6 +449,36 @@ if ($SelfTest) {
         @{
             Name = 'the baseline already carries the directive'
             Before = (New-Envelope (New-Diagnostic $true)); After = (New-Envelope (New-Diagnostic $true)); Accept = $false
+        },
+        @{
+            Name = 'the directive is added but the rest of the document is reformatted'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"filesChanged":0', '"filesChanged": 0')); Accept = $false
+        },
+        @{
+            Name = 'the directive is added but another value changes case'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('Trailing whitespace', 'TRAILING WHITESPACE')); Accept = $false
+        },
+        @{
+            Name = 'the directive is added but another string changes its escape spelling'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"path":"a.verse"', '"path":"\u0061.verse"')); Accept = $false
+        },
+        @{
+            Name = 'the directive is added under a wrongly cased member name'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"suppressedBy"', '"SuppressedBy"')); Accept = $false
+        },
+        @{
+            Name = 'a singleton array as the directive mode'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"mode":"disable-next-line"', '"mode":["disable-line"]')); Accept = $false
+        },
+        @{
+            Name = 'a wrongly cased mode member inside the directive'
+            Before = (New-Envelope (New-DiagnosticWithoutDirective $true));
+            After = ((New-Envelope (New-Diagnostic $true)).Replace('"mode":"disable-next-line"', '"Mode":"disable-next-line"')); Accept = $false
         }
     )
     foreach ($row in $jsonRows) {
@@ -342,7 +489,7 @@ if ($SelfTest) {
             throw "suppressedBy self-check failed for '$($row.Name)': expected accepted=$($row.Accept), got $actual ($($script:suppressedByFailure))"
         }
     }
-    Write-Output "suppressedBy self-check passed ($($jsonRows.Count) rows): only a well-formed additive directive on every diagnostic is accepted."
+    Write-Output "suppressedBy self-check passed ($($jsonRows.Count) rows): only a well-formed additive directive on every diagnostic is accepted and the remaining text stays byte-identical."
     exit 0
 }
 if ($Profile -notin @('release', 'dev')) { throw "Unsupported profile '$Profile'; use release or dev" }
