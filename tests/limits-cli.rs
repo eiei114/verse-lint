@@ -17,6 +17,13 @@ use std::{
 
 const MIB: usize = 1024 * 1024;
 
+/// The exact text a finding past the 10,000-diagnostic budget produces. The
+/// lint path prefixes it with the finding's position, the fix path renders the
+/// same failure from its byte offset, so both forms are matched exactly rather
+/// than by a substring this test invented.
+const DIAGNOSTIC_LIMIT_MESSAGE: &str =
+    "diagnostic limit exceeded (10000 per invocation, including suppressed); inspection incomplete";
+
 fn run(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_verse-lint"))
         .current_dir(root)
@@ -70,6 +77,17 @@ fn assert_execution_limit_failure(out: &Output, report: &Value, needle: &str) {
         messages.iter().any(|message| message.contains(needle)),
         "expected {needle:?} in {messages:?}"
     );
+}
+
+/// How many listed diagnostics one path owns, so a cross-file regression reads
+/// from the failure message as the file whose findings the assertion counts.
+fn diagnostics_for(report: &Value, path: &str) -> usize {
+    report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["path"] == path)
+        .count()
 }
 
 fn heavy_enabled() -> bool {
@@ -402,6 +420,202 @@ fn diagnostic_limit_boundary_includes_suppressed_findings() {
     assert_eq!(report["summary"]["complete"], true);
     assert_eq!(report["summary"]["suppressed"], 10_000);
     assert!(report["diagnostics"].as_array().unwrap().is_empty());
+}
+
+/// `docs/cli.md`: at most 10,000 diagnostics "per invocation". The budget one
+/// file spends is not available to the next, so two files whose findings reach
+/// exactly 10,000 are one complete lint result, and the single finding the
+/// shared budget still left for the second file lists under the second file's
+/// own path.
+#[test]
+fn diagnostic_budget_is_shared_across_files_of_one_invocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let nearly = dir.path().join("nearly.verse");
+    let tail = dir.path().join("tail.verse");
+    fs::write(&nearly, " \n".repeat(9_999)).unwrap();
+    fs::write(&tail, " \n").unwrap();
+
+    let (out, report) = json(dir.path(), &["nearly.verse", "tail.verse"]);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert_eq!(report["summary"]["complete"], true, "{report}");
+    assert_eq!(report["summary"]["filesChecked"], 2, "{report}");
+    assert_eq!(
+        report["diagnostics"].as_array().unwrap().len(),
+        10_000,
+        "{report}"
+    );
+    assert_eq!(diagnostics_for(&report, "nearly.verse"), 9_999, "{report}");
+    assert_eq!(diagnostics_for(&report, "tail.verse"), 1, "{report}");
+    assert!(
+        report["executionErrors"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
+
+    // The one finding the second file owns is reported at its own position, not
+    // merged into the first file's list.
+    let tail_finding = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["path"] == "tail.verse")
+        .unwrap();
+    assert_eq!(tail_finding["ruleId"], "V1001", "{report}");
+    assert_eq!(tail_finding["range"]["start"]["line"], 1, "{report}");
+    assert_eq!(tail_finding["range"]["start"]["column"], 1, "{report}");
+}
+
+/// A clean file takes nothing from the budget, so a later clean file must not
+/// fail because an earlier file already spent all 10,000: it is still inspected
+/// and still counted in `summary.filesChecked`. The names sort so the spending
+/// file is inspected first (`a-spent` before `b-clean`), which is the case this
+/// pins.
+#[test]
+fn a_clean_file_after_an_exhausted_budget_is_still_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let spent = dir.path().join("a-spent.verse");
+    let clean = dir.path().join("b-clean.verse");
+    fs::write(&spent, " \n".repeat(10_000)).unwrap();
+    fs::write(&clean, "A := 1\n").unwrap();
+
+    let (out, report) = json(dir.path(), &["a-spent.verse", "b-clean.verse"]);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert_eq!(report["summary"]["complete"], true, "{report}");
+    assert_eq!(report["summary"]["filesChecked"], 2, "{report}");
+    assert_eq!(
+        report["diagnostics"].as_array().unwrap().len(),
+        10_000,
+        "{report}"
+    );
+    assert_eq!(
+        diagnostics_for(&report, "a-spent.verse"),
+        10_000,
+        "{report}"
+    );
+    assert_eq!(diagnostics_for(&report, "b-clean.verse"), 0, "{report}");
+    assert!(
+        report["executionErrors"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
+}
+
+/// The finding a second file adds past the exhausted budget does not silently
+/// vanish: it is the execution error, it names the file that produced it, and
+/// the file that completed before it keeps its diagnostics. `--fix` starts no
+/// fix, so neither file is written.
+#[test]
+fn a_finding_past_an_exhausted_budget_in_a_later_file_is_an_execution_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.verse");
+    let second = dir.path().join("second.verse");
+    fs::write(&first, " \n".repeat(10_000)).unwrap();
+    fs::write(&second, " \n").unwrap();
+    let first_before = fs::read(&first).unwrap();
+    let second_before = fs::read(&second).unwrap();
+
+    let (out, report) = json(dir.path(), &["first.verse", "second.verse"]);
+    assert_eq!(out.status.code(), Some(2), "{report}");
+    assert_eq!(report["summary"]["complete"], false, "{report}");
+    assert_eq!(diagnostics_for(&report, "first.verse"), 10_000, "{report}");
+    assert_eq!(diagnostics_for(&report, "second.verse"), 0, "{report}");
+    let errors = report["executionErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{report}");
+    assert_eq!(errors[0]["path"], "second.verse", "{report}");
+    assert_eq!(
+        errors[0]["message"].as_str().unwrap(),
+        format!("1:1: {DIAGNOSTIC_LIMIT_MESSAGE}"),
+        "{report}"
+    );
+
+    // The fix path renders the same failure from its byte offset instead of a
+    // line and column; only the position form differs from the lint path.
+    let (out, report) = json(dir.path(), &["first.verse", "second.verse", "--fix"]);
+    assert_eq!(out.status.code(), Some(2), "{report}");
+    assert_eq!(report["summary"]["complete"], false, "{report}");
+    assert_eq!(report["summary"]["filesChanged"], 0, "{report}");
+    assert_eq!(diagnostics_for(&report, "first.verse"), 10_000, "{report}");
+    let errors = report["executionErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{report}");
+    assert_eq!(errors[0]["path"], "second.verse", "{report}");
+    assert_eq!(
+        errors[0]["message"].as_str().unwrap(),
+        format!("{DIAGNOSTIC_LIMIT_MESSAGE} (byte 0)"),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read(&first).unwrap(),
+        first_before,
+        "--fix must not write a file that completed before the limit failure"
+    );
+    assert_eq!(
+        fs::read(&second).unwrap(),
+        second_before,
+        "--fix must not write the file that exceeded the limit"
+    );
+}
+
+/// Suppressed findings of an earlier file consume the invocation budget, so a
+/// later file's finding is the same execution error whether or not
+/// `--show-suppressed` lists what the earlier file hid.
+#[test]
+fn suppressed_findings_of_an_earlier_file_consume_the_shared_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut body = String::new();
+    for _ in 0..10_000 {
+        body.push_str("# verse-lint: disable-next-line V1001 -- test\n \n");
+    }
+    let hidden = dir.path().join("hidden.verse");
+    let later = dir.path().join("later.verse");
+    fs::write(&hidden, &body).unwrap();
+    fs::write(&later, " \n").unwrap();
+
+    for show_suppressed in [false, true] {
+        let mut args = vec!["hidden.verse", "later.verse"];
+        if show_suppressed {
+            args.push("--show-suppressed");
+        }
+        let (out, report) = json(dir.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "show_suppressed={show_suppressed}: {report}"
+        );
+        assert_eq!(
+            report["summary"]["complete"], false,
+            "show_suppressed={show_suppressed}: {report}"
+        );
+        assert_eq!(
+            report["summary"]["suppressed"], 10_000,
+            "show_suppressed={show_suppressed}: {report}"
+        );
+        let errors = report["executionErrors"].as_array().unwrap();
+        assert_eq!(
+            errors.len(),
+            1,
+            "show_suppressed={show_suppressed}: {report}"
+        );
+        assert_eq!(
+            errors[0]["path"], "later.verse",
+            "show_suppressed={show_suppressed}: {report}"
+        );
+        assert_eq!(
+            errors[0]["message"].as_str().unwrap(),
+            format!("1:1: {DIAGNOSTIC_LIMIT_MESSAGE}"),
+            "show_suppressed={show_suppressed}: {report}"
+        );
+        // Listing the earlier file's hidden findings changes what is shown, not
+        // what the budget counted.
+        let listed = diagnostics_for(&report, "hidden.verse");
+        assert_eq!(
+            listed,
+            if show_suppressed { 10_000 } else { 0 },
+            "show_suppressed={show_suppressed}: {report}"
+        );
+        assert_eq!(
+            diagnostics_for(&report, "later.verse"),
+            0,
+            "show_suppressed={show_suppressed}: {report}"
+        );
+    }
 }
 
 /// `docs/parser-design.md`: 250,000 tokens. Exactly 250,000 tokens scan; the
