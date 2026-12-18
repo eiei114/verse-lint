@@ -508,7 +508,11 @@ Every limit above is covered at its boundary and one step past it by
 `tests/limits-cli.rs` and the unit tests in `src/`. Past-limit runs assert exit 2,
 an execution-error classification (never a lint rule), `complete: false`, and that
 `--fix` wrote nothing. Walk limits also assert that files discovered before the
-failure keep their diagnostics.
+failure keep their diagnostics. The diagnostic budget applies to the whole
+invocation, so it is also covered across files: one file spends the budget, a
+clean later file still succeeds and is still counted, the finding a later file
+adds past the spent budget is the execution error naming that file, and the
+suppressed findings of the earlier file are shown to consume the same budget.
 
 Two limits are only proven at the predicate level in the ordinary verification
 path, because reaching them literally needs a heavy fixture. Both have a full
