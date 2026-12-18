@@ -38,8 +38,12 @@ alpha.
   begins exactly `verse-lint:` are directives, so strings and block comments can
   never suppress a finding. `--show-suppressed` also lists the findings a
   directive removed, marked ` (suppressed)` in text and `"suppressed": true` in
-  JSON (SARIF keeps them out of `results`); it does not say which directive
-  removed them, and they never change the exit code.
+  JSON (SARIF keeps them out of `results`), and each diagnostic carries
+  `suppressedBy` — the directive's `mode` (`disable-line` or
+  `disable-next-line`) and the `#` position of the comment that removed the
+  finding, `null` on an active one — so a reviewer jumps to the directive
+  instead of re-reading the file. When two directives reach one finding the
+  earlier one is reported. Suppressed findings never change the exit code.
 - `--explain <RULE>` prints a registered rule's registry summary line — ID, name,
   default selection, default severity, safe-fix capability — followed by its
   `docs/rules/<id>.md` document, which is embedded in the binary at build time.

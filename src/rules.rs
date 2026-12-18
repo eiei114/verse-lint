@@ -603,10 +603,12 @@ fn lint_with(
         count += 1;
         let mut diagnostic =
             Diagnostic::new(path, source, range, rule, severities.get(rule.id).copied());
-        if suppressions.contains(diagnostic.range.start.line, rule.id) {
-            // Marked at the source of truth: the flag travels with the finding,
-            // so text, JSON and SARIF cannot disagree about what was suppressed.
-            diagnostic.suppressed = true;
+        if let Some(directive) = suppressions.directive(diagnostic.range.start.line, rule.id) {
+            // Marked at the source of truth: the flag and the directive that
+            // removed it travel with the finding, so text, JSON, SARIF and
+            // GitHub cannot disagree about what was suppressed or by which
+            // directive.
+            diagnostic.suppress(source, directive);
             result.suppressed.push(diagnostic);
         } else {
             result.diagnostics.push(diagnostic);

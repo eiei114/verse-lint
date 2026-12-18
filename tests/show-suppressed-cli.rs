@@ -41,6 +41,37 @@ fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
+/// The byte offset, one-based line and one-based column of the first `needle`
+/// in `source`. Tests compute the directive position this way instead of pinning
+/// numbers, so a fixture edit cannot silently move the assertion.
+fn locate(source: &str, needle: &str) -> (usize, usize, usize) {
+    let offset = source
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} is in the fixture"));
+    let line = source[..offset].matches('\n').count() + 1;
+    let column = offset - source[..offset].rfind('\n').map_or(0, |i| i + 1) + 1;
+    (offset, line, column)
+}
+
+/// The position object a document reports for `needle`, as the values JSON must
+/// carry for it.
+fn reported_position(value: &Value) -> (u64, u64, u64) {
+    (
+        value["byteOffset"].as_u64().expect("byteOffset"),
+        value["line"].as_u64().expect("line"),
+        value["column"].as_u64().expect("column"),
+    )
+}
+
+fn suppressed_diagnostics(report: &Value) -> Vec<&Value> {
+    report["diagnostics"]
+        .as_array()
+        .expect("diagnostics array")
+        .iter()
+        .filter(|diagnostic| diagnostic["suppressed"] == true)
+        .collect()
+}
+
 /// One suppressed V1001, one active V1001, and enough control that a mistake in
 /// ordering, marking or counting is visible.
 const MIXED: &str = concat!(
@@ -72,6 +103,11 @@ fn default_output_is_unchanged_for_text_json_and_exit() {
         assert_eq!(
             diagnostic["suppressed"], false,
             "a default run lists active findings only"
+        );
+        assert_eq!(
+            diagnostic["suppressedBy"],
+            Value::Null,
+            "an active finding carries a null directive in every run: {diagnostic}"
         );
     }
 }
@@ -112,11 +148,22 @@ fn json_marks_each_finding_and_keeps_the_summary_counting_rule() {
     assert_eq!(suppressed[0]["range"]["start"]["line"], 3);
     assert_eq!(suppressed[0]["ruleId"], "V1001");
     assert_eq!(suppressed[0]["severity"], "error");
-    // Every listed object carries the flag, not only the suppressed one.
+    // The suppression names the directive that removed it, at the `#` of the
+    // line-2 comment, in the same coordinate terms as the finding's range.
+    let directive = locate(MIXED, "# verse-lint: disable-next-line");
+    assert_eq!(suppressed[0]["suppressedBy"]["mode"], "disable-next-line");
+    assert_eq!(
+        reported_position(&suppressed[0]["suppressedBy"]["position"]),
+        (directive.0 as u64, directive.1 as u64, directive.2 as u64)
+    );
     for diagnostic in report["diagnostics"].as_array().unwrap() {
         assert!(
             diagnostic.get("suppressed").is_some(),
             "the flag must be present on both kinds: {diagnostic}"
+        );
+        assert!(
+            diagnostic.get("suppressedBy").is_some(),
+            "the directive must be present on both kinds: {diagnostic}"
         );
     }
     // Active findings still count; the suppressed one only shows up here.
@@ -423,6 +470,189 @@ fn fix_reports_suppressed_findings_at_the_saved_source_positions() {
     assert_eq!(report["summary"]["filesChanged"], 1);
     assert_eq!(report["summary"]["suppressed"], 1);
     assert!(report["diagnostics"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn each_directive_mode_reports_the_position_of_its_own_hash_token() {
+    // `disable-line` sits on the finding's own physical line and needs code
+    // before the comment; `disable-next-line` sits on the line above. V2001 is
+    // the rule used because a line-length finding can end in a comment, which a
+    // trailing-whitespace finding cannot.
+    let own_line = format!(
+        "A := 1{}# verse-lint: disable-line V2001 -- own line\n",
+        " ".repeat(120)
+    );
+    let above_line = "# verse-lint: disable-next-line V2001 -- line above\n";
+    let long_line = format!("A := \"{}\"\n", "x".repeat(160));
+    let source = format!("{own_line}{above_line}{long_line}");
+    let dir = project(&[("a.verse", &source)]);
+    let (code, report) = json(
+        dir.path(),
+        &["a.verse", "--select", "V2001", "--show-suppressed"],
+    );
+    assert_eq!(code, 0, "both findings are suppressed: {report}");
+    let suppressed = suppressed_diagnostics(&report);
+    assert_eq!(suppressed.len(), 2, "{report}");
+    let own = locate(&source, "# verse-lint: disable-line V2001");
+    let above = locate(&source, "# verse-lint: disable-next-line V2001");
+    let mut found: Vec<(u64, String)> = suppressed
+        .iter()
+        .map(|diagnostic| {
+            let position = reported_position(&diagnostic["suppressedBy"]["position"]);
+            (
+                position.0,
+                diagnostic["suppressedBy"]["mode"]
+                    .as_str()
+                    .expect("mode")
+                    .to_string(),
+            )
+        })
+        .collect();
+    found.sort();
+    let mut expected = vec![
+        (own.0 as u64, "disable-line".to_string()),
+        (above.0 as u64, "disable-next-line".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(
+        found, expected,
+        "each mode must report its own `#`: {report}"
+    );
+    // The position is the token start in the finding's own coordinate terms,
+    // never the comment body or the line start.
+    for diagnostic in &suppressed {
+        let position = reported_position(&diagnostic["suppressedBy"]["position"]);
+        let (offset, line, column) = if position.0 == own.0 as u64 {
+            own
+        } else {
+            above
+        };
+        assert_eq!(position, (offset as u64, line as u64, column as u64));
+    }
+}
+
+#[test]
+fn one_finding_reachable_by_both_modes_reports_the_earlier_directive() {
+    // `disable-next-line` on line 1 and `disable-line` on line 2 both remove
+    // line 2's V2001. The earlier byte offset wins, so one finding names one
+    // directive regardless of parse order (`docs/suppressions.md`).
+    let above = "# verse-lint: disable-next-line V2001 -- earlier\n";
+    let own = format!(
+        "A := 1{}# verse-lint: disable-line V2001 -- later\n",
+        " ".repeat(120)
+    );
+    let source = format!("{above}{own}");
+    let dir = project(&[("a.verse", &source)]);
+    let (code, report) = json(
+        dir.path(),
+        &["a.verse", "--select", "V2001", "--show-suppressed"],
+    );
+    assert_eq!(code, 0, "the only finding is suppressed: {report}");
+    let suppressed = suppressed_diagnostics(&report);
+    assert_eq!(suppressed.len(), 1, "one finding, listed once: {report}");
+    let earlier = locate(&source, "# verse-lint: disable-next-line V2001");
+    let later = locate(&source, "# verse-lint: disable-line V2001");
+    assert!(earlier.0 < later.0, "the fixture orders both directives");
+    assert_eq!(suppressed[0]["suppressedBy"]["mode"], "disable-next-line");
+    assert_eq!(
+        reported_position(&suppressed[0]["suppressedBy"]["position"]),
+        (earlier.0 as u64, earlier.1 as u64, earlier.2 as u64),
+        "the earlier directive must be the reported one: {report}"
+    );
+}
+
+#[test]
+fn one_directive_naming_several_ids_reports_one_identical_suppression() {
+    // A line long enough for V2001 and ending in the whitespace V1001 reports:
+    // one directive naming both IDs removed both findings, so both report the
+    // same mode and position.
+    let directive = "# verse-lint: disable-next-line V1001,V2001 -- shared\n";
+    let body = format!("A := 1{}\n", " ".repeat(130));
+    let source = format!("{directive}{body}");
+    let dir = project(&[("a.verse", &source)]);
+    let (code, report) = json(
+        dir.path(),
+        &["a.verse", "--select", "V1001,V2001", "--show-suppressed"],
+    );
+    assert_eq!(code, 0, "both findings are suppressed: {report}");
+    let suppressed = suppressed_diagnostics(&report);
+    assert_eq!(suppressed.len(), 2, "{report}");
+    let mut rules: Vec<&str> = suppressed
+        .iter()
+        .map(|diagnostic| diagnostic["ruleId"].as_str().expect("ruleId"))
+        .collect();
+    rules.sort();
+    assert_eq!(rules, ["V1001", "V2001"], "{report}");
+    assert_eq!(
+        suppressed[0]["suppressedBy"], suppressed[1]["suppressedBy"],
+        "one directive naming two IDs is shared: {report}"
+    );
+    let position = locate(&source, "# verse-lint: disable-next-line");
+    assert_eq!(
+        reported_position(&suppressed[0]["suppressedBy"]["position"]),
+        (position.0 as u64, position.1 as u64, position.2 as u64)
+    );
+    assert_eq!(suppressed[0]["suppressedBy"]["mode"], "disable-next-line");
+}
+
+#[test]
+fn fix_rederives_the_directive_position_from_the_saved_source() {
+    // The fix removes two bytes above the directive, so the pre-write and
+    // post-write offsets are different numbers. Reporting the pre-write offset
+    // after a save would point at the wrong bytes, which is what this pins.
+    let before = format!(
+        "A := 1  \nB := 2{}# verse-lint: disable-line V2001 -- policy\n",
+        " ".repeat(120)
+    );
+    let dir = project(&[("a.verse", &before)]);
+    let (code, unread) = json(
+        dir.path(),
+        &["a.verse", "--select", "V1001,V2001", "--show-suppressed"],
+    );
+    assert_eq!(code, 1, "the active V1001 still fails: {unread}");
+    let suppressed = suppressed_diagnostics(&unread);
+    assert_eq!(suppressed.len(), 1, "{unread}");
+    let inspected = locate(&before, "# verse-lint: disable-line");
+    assert_eq!(
+        reported_position(&suppressed[0]["suppressedBy"]["position"]),
+        (inspected.0 as u64, inspected.1 as u64, inspected.2 as u64)
+    );
+
+    let dir = project(&[("a.verse", &before)]);
+    let (code, report) = json(
+        dir.path(),
+        &[
+            "a.verse",
+            "--select",
+            "V1001,V2001",
+            "--fix",
+            "--show-suppressed",
+        ],
+    );
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["summary"]["filesChanged"], 1);
+    let saved = fs::read_to_string(dir.path().join("a.verse")).unwrap();
+    assert_eq!(
+        saved,
+        format!(
+            "A := 1\nB := 2{}# verse-lint: disable-line V2001 -- policy\n",
+            " ".repeat(120)
+        ),
+        "the fix must remove only the line-1 padding"
+    );
+    let suppressed = suppressed_diagnostics(&report);
+    assert_eq!(suppressed.len(), 1, "{report}");
+    let after = locate(&saved, "# verse-lint: disable-line");
+    assert_eq!(
+        after.0,
+        inspected.0 - 2,
+        "the fixture moves the directive, so the two positions differ"
+    );
+    assert_eq!(
+        reported_position(&suppressed[0]["suppressedBy"]["position"]),
+        (after.0 as u64, after.1 as u64, after.2 as u64),
+        "the directive position must describe the saved source: {report}"
+    );
 }
 
 #[test]
