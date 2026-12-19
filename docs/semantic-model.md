@@ -146,7 +146,7 @@ Constructs recorded as unsupported today:
 | `map_literal` | a map literal's entries are modelled as unsupported rather than guessed: the file is parseable, but the graph refuses to claim its keys/values are resolved |
 | `named_argument` | argument names are not binding positions |
 | `case_arm` | patterns match names this model does not bind |
-| `else_if_clause` | an `else if` alternative is skipped whole: its condition and branches are not walked, so names inside are neither bound nor referenced |
+| `else_if_clause` (an `else if` alternative in indented-clause form: a colon-bodied clause inside an indented `if:` chain, or an `else if:` clause) | the alternative is skipped whole: its condition and branches are not walked, so names inside are neither bound nor referenced. A wholly parenthesised `if (c): … else if (c2): …` chain folds its alternatives into the same `if_expression` and has no `else_if_clause` node, so that form stays walkable |
 | `member_access` on `self` outside a class | there is no enclosing class scope to resolve the receiver against |
 | `where_clause`, `constrained_type` | generic/constraint names are outside the working set |
 | `module_scoped_identifier`, `qualified_type` | cross-file scope is out of scope |
