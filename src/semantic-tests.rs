@@ -284,6 +284,26 @@ fn constructor_decl_with_effects_marks_semantics_incomplete() {
     assert_eq!(binding(&model, "Next").kind, BindingKind::Constant);
 }
 
+/// Every `else if` alternative of an indented `if:` chain is an
+/// `else_if_clause` node the walker records as unsupported instead of
+/// descending into, so a parseable `else if` source makes the graph incomplete
+/// and unreportable.
+#[test]
+fn else_if_clause_marks_semantics_incomplete() {
+    let (_, model) = graph(
+        "F(Flag:logic, Delay:int):void =\n    if:\n        Flag\n    then:\n        Start()\n    else if (Delay > 0):\n        Retry()\n",
+    );
+    assert!(!model.is_complete());
+    assert_eq!(model.skipped().get("else_if_clause"), Some(&1));
+    assert!(model.reportable().is_none());
+
+    // Control: the same `if` without the alternative stays complete, so the
+    // incompleteness above is the `else if` clause and nothing else.
+    let (_, complete) =
+        graph("F(Flag:logic):void =\n    if:\n        Flag\n    then:\n        Start()\n");
+    assert!(complete.is_complete(), "{:?}", complete.skipped());
+}
+
 #[test]
 fn for_filter_binding_is_visible_after_its_initializer_and_until_the_loop_ends() {
     let (source, model) = graph(

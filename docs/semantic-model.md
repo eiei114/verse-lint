@@ -146,11 +146,13 @@ Constructs recorded as unsupported today:
 | `map_literal` | a map literal's entries are modelled as unsupported rather than guessed: the file is parseable, but the graph refuses to claim its keys/values are resolved |
 | `named_argument` | argument names are not binding positions |
 | `case_arm` | patterns match names this model does not bind |
+| `else_if_clause` (an `else if` alternative in indented-clause form: a colon-bodied clause inside an indented `if:` chain, or an `else if:` clause) | the alternative is skipped whole: its condition and branches are not walked, so names inside are neither bound nor referenced. A wholly parenthesised `if (c): … else if (c2): …` chain folds its alternatives into the same `if_expression` and has no `else_if_clause` node, so that form stays walkable |
 | `member_access` on `self` outside a class | there is no enclosing class scope to resolve the receiver against |
 | `where_clause`, `constrained_type` | generic/constraint names are outside the working set |
 | `module_scoped_identifier`, `qualified_type` | cross-file scope is out of scope |
 | `module_path` | a package path binds names this model cannot see |
 | `enum_variant` | variants are enum members, not bound in the working set |
+| `effectful_type_definition` (a `type_definition` with effect specifiers) | the shared `:=` node can represent a constructor with a parameter scope and archetype fields, and the type/constant walker models neither part of that declaration |
 | `local_module_path` with more than one segment | the enclosing module is unresolvable |
 | any unrecognised node kind | fail closed rather than guess |
 
